@@ -41,10 +41,30 @@ Fill in one section per ticket. Short is fine; specific is better. Point at file
 
 ## BE-6: Settled bookings never show as completed
 
-- **Cause:**
+Worked test-first: each cause below was a failing test committed on its own (`test(BE-6): ... (red)`) before the commit that fixed it (`fix(BE-6): ... (green)`).
+
+- **Cause:** Nothing consumed `payment.booking.settled`. The booking's reaction (`src/modules/booking/settlement-reaction.ts`) existed but was left out of `src/app/subscriptions.ts` behind a TODO, so the booking never got its `settle` activity (phase stayed `returned`), `settlement_status` stayed `OPEN` (the bill stayed open to damage), and `booking.settled` was never announced (no "Your rental is complete"). Subscribing it was not enough, because the handler was not safe for the bus:
+  1. The "already SETTLED?" check ran before the transaction, without a lock: copies delivered at the same moment all passed it and logged two `settle` activities and two `booking.settled` events.
+  2. `booking.settled` was enqueued after the transaction committed: a crash in between left the booking SETTLED with no event, and every redelivery then answered `duplicate`, so the notification was lost for good.
+  3. `notify` stored a notification per delivery, so a redelivered `booking.settled` told each side twice.
+  4. A dropped `payment.booking.settled` was never recovered.
+  5. It would settle a booking in any phase.
 - **Fix:**
-- **Tests added:**
+  - `app/subscriptions.ts`: subscribe `onPaymentSettled` as `booking.settlement-reaction`.
+  - `booking/settlement-reaction.ts`: `applySettlement` takes the booking row `FOR UPDATE` (the same lock booking uses for changes), checks `settlement_status` and the phase under it, and writes the status, the `settle` activity and the `booking.settled` outbox row in one transaction. The booking's own state is the idempotency key, so a copy under another message id, or the catch-up job, is also a no-op. A booking that is not `returned` is logged and left alone.
+  - `notification/service.ts`: `notify` inserts `(consumer, message_id)` into `processed_messages` and the notifications in one transaction; a copy hits the primary key (a concurrent one waits for the first to commit) and stores nothing. This applies to every topic `notify` handles.
+  - `app/workers.ts`: the hourly jobs also run `catchUpSettlements`, which applies every finished settlement (`COMPLETED`/`COMPLETED_BALANCE_DUE`) whose booking is still `OPEN`. `runScheduledJobs` returns a new `settlementsCaughtUp` field next to the existing ones.
+- **Tests added:** `tests/booking-settled.test.ts` (12 tests)
+  - Completion: phase `settled`, one `settle` activity, one `booking.settled`, completion notification to both sides; the balance due appears in the renter's message; a new damage entry gets `CONFLICT`.
+  - Duplicates: a later redelivery (guard; passed before the fix); three copies delivered concurrently; `booking.settled` delivered twice concurrently notifies once.
+  - Crash halfway: a test trigger fails the `booking.settled` outbox insert; the booking is still `OPEN` with no activity and no event, and the redelivery completes it once.
+  - Lost message: the booking stays `OPEN` until `runScheduledJobs`, which completes it; running the job again and then a late copy changes nothing (guard).
+  - Edge cases: a booking that is only accepted is not settled; an unknown booking and an unreadable payload are ignored without throwing (guards).
 - **What I would do next:**
+  - BE-5 builds on this. `addBillEntry` still checks `settlement_status` outside the booking lock, so an entry can land between payment reading `charges_total` and this handler; that race is BE-5's design.
+  - Backfill: the first hourly run will complete every booking settled before this fix and send a late "Your rental is complete". I would run it once by hand with notifications muted (or date-limited) before turning the job on.
+  - A settlement for a booking that is not `returned` is retried and logged every hour; it should raise an alert, not only a log line.
+  - Review `payment.release-holds-on-cancel` the same way for duplicate and concurrent delivery.
 
 ## Anything else
 
