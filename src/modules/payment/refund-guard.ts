@@ -1,7 +1,7 @@
 import type { Deps } from '../../app/deps';
 import { withTransaction } from '../../infra/db/pool';
 import type { BookingMoney } from './ledger';
-import { applyRefund, isRefundBooked, loadBookingMoney } from './ledger.repository';
+import { applyRefund, intentLedger, isRefundBooked, loadBookingMoney } from './ledger.repository';
 import { isOutsideRefund } from './refund-origin';
 
 /** The provider has refunds on a PaymentIntent that the ledger cannot record (yet): do not refund on these numbers. */
@@ -27,7 +27,9 @@ export async function syncRefundsBeforeRefund(deps: Deps, input: { bookingId: st
     await withTransaction(deps.pool, (tx) => applyRefund(tx, deps, refund, refund.created, fee));
   }
   const money = await loadBookingMoney(deps.pool, input.bookingId);
-  const providerRefunded = live.reduce((s, r) => s + r.amount, 0);
+  // The provider lists its own Refund for the uncaptured part of a hold too; that is not money refunded from the charge.
+  const remainders = new Set((await intentLedger(deps.pool, input.intentId)).filter((e) => e.kind === 'HOLD_REMAINDER_REFUND').map((e) => e.objectId));
+  const providerRefunded = live.filter((r) => !remainders.has(r.id)).reduce((s, r) => s + r.amount, 0);
   const ledgerRefunded = money.charges.find((c) => c.intentId === input.intentId)?.refunded ?? 0;
   if (providerRefunded > ledgerRefunded) throw new LedgerBehindProvider(input.intentId);
   return money;
