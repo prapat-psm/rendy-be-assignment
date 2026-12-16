@@ -28,13 +28,17 @@ export async function onPaymentSettled(deps: Deps, message: BusMessage): Promise
     logger.error('payment.booking.settled: unknown booking', { bookingId: event.bookingId });
     return 'ignored';
   }
-  if (booking.settlementStatus === 'SETTLED') return 'duplicate';
 
   const at = deps.clock.now();
-  await withTransaction(deps.pool, async (tx) => {
+  const applied = await withTransaction(deps.pool, async (tx) => {
+    // Copies of this message can arrive at the same moment: decide under the booking row lock, not before it.
+    const { rows } = await tx.query<{ settlement_status: string }>('SELECT settlement_status FROM bookings WHERE id = $1 FOR UPDATE', [booking.id]);
+    if (rows[0]?.settlement_status === 'SETTLED') return false;
     await repo.markSettled(tx, booking.id, event.settlementId, at);
     await repo.insertActivity(tx, { bookingId: booking.id, type: 'settle', actorId: 'payment', actorRole: 'SYSTEM', note: `settlement ${event.settlementId}`, at });
+    return true;
   });
+  if (!applied) return 'duplicate';
   await enqueue(deps.pool, {
     topic: Topic.BookingSettled,
     key: booking.id,
