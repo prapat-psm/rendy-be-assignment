@@ -115,10 +115,11 @@ export async function applyPaymentIntent(
   tx: PoolClient,
   pi: PaymentIntent,
   at: number,
+  opts: { source?: 'webhook' | 'provider_read' } = {},
 ): Promise<{ bookingId: string; inserted: LedgerFact[] } | null> {
   const charge = await lockChargeByIntent(tx, pi.id);
   if (!charge) return null;
-  if (shouldApplyStatus({ currentStatus: charge.status, currentAt: charge.statusAt, incomingStatus: pi.status, incomingAt: at })) {
+  if (shouldApplyStatus({ currentStatus: charge.status, currentAt: charge.statusAt, incomingStatus: pi.status, incomingAt: at, source: opts.source })) {
     if (statusRank(pi.status) < statusRank(charge.status)) {
       logger.warn('payment status moved backwards', { chargeId: charge.id, from: charge.status, to: pi.status, at });
     }

@@ -26,7 +26,8 @@ export const statusRank = (status: string): number => (known(status) ? INTENT_ST
  *
  * Event times are whole seconds, and the provider sends `created`, `processing` and `requires_capture` (or `succeeded`)
  * of one checkout within the same second. Events of the same second cannot be ordered by time, so the one further along
- * (higher rank) wins; a same-second event that would move the status backwards is ignored.
+ * (higher rank) wins; a same-second event that would move the status backwards is ignored. A status we read from the
+ * provider ourselves (`provider_read`) is the provider's answer now, so it wins a same-second tie in either direction.
  */
 export function shouldApplyStatus(input: {
   currentStatus: string | null;
@@ -34,10 +35,12 @@ export function shouldApplyStatus(input: {
   currentAt: number | null;
   incomingStatus: string;
   incomingAt: number;
+  /** Where the incoming status comes from. Default `webhook`. */
+  source?: 'webhook' | 'provider_read';
 }): boolean {
   if (input.currentStatus === input.incomingStatus) return false;
   if (input.currentStatus && isTerminal(input.currentStatus)) return false;
   if (input.currentAt != null && input.incomingAt < input.currentAt) return false;
-  if (input.currentAt != null && input.incomingAt === input.currentAt) return statusRank(input.incomingStatus) > statusRank(input.currentStatus ?? '');
+  if (input.currentAt != null && input.incomingAt === input.currentAt && input.source !== 'provider_read') return statusRank(input.incomingStatus) > statusRank(input.currentStatus ?? '');
   return true;
 }

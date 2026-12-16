@@ -8,6 +8,10 @@ import { isTerminal } from './status';
  * Before acting on deposit holds (settle, release on cancel), asks the provider for every deposit whose projected status
  * is neither terminal nor `requires_capture`. A hold whose webhooks were applied out of order (BE-1), or never arrived,
  * would otherwise be skipped: not captured at settlement, not released on cancel. Returns the charges as they are now.
+ *
+ * It calls the provider for each such deposit, abandoned checkouts (`requires_payment_method`) included. A provider
+ * error is not caught on purpose: settling on the stale status is the BE-1 bug itself (renter billed, hold left on the
+ * card). Settle fails and the lender retries; the cancel handler throws and the bus redelivers.
  */
 export async function syncPendingDeposits(deps: Deps, bookingId: string): Promise<Charge[]> {
   const charges = await chargesOf(deps.pool, bookingId);
@@ -16,7 +20,7 @@ export async function syncPendingDeposits(deps: Deps, bookingId: string): Promis
   for (const charge of pending) {
     const pi = await deps.provider.retrievePaymentIntent(charge.intentId);
     if (pi.status !== charge.status) logger.info('deposit status refreshed from the provider', { chargeId: charge.id, from: charge.status, to: pi.status });
-    await withTransaction(deps.pool, (tx) => applyPaymentIntent(tx, pi, deps.clock.seconds()));
+    await withTransaction(deps.pool, (tx) => applyPaymentIntent(tx, pi, deps.clock.seconds(), { source: 'provider_read' }));
   }
   return chargesOf(deps.pool, bookingId);
 }
