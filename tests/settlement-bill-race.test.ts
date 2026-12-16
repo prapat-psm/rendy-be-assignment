@@ -250,4 +250,17 @@ describe('review follow-ups', () => {
     const { rows } = await deps.pool.query('SELECT settlement_id FROM bill_closures WHERE booking_id = $1', [bookingId]);
     expect(rows.map((r) => r.settlement_id)).toEqual([s.id]);
   });
+
+  it('refunds a bill lowered while the settlement is still finishing, without waiting for the hourly job', async () => {
+    const bookingId = await settledWithDamage();
+    // The moment between the settlement's last read of the bill and its outcome being written.
+    await deps.pool.query(`UPDATE settlements SET status = 'EXECUTING' WHERE booking_id = $1`, [bookingId]);
+    await lower(bookingId, 10_000);
+    await drainOutbox(deps);
+    await deps.bus.deliver(deps);
+    await deps.pool.query(`UPDATE settlements SET status = 'COMPLETED' WHERE booking_id = $1`, [bookingId]);
+    // The message was not acknowledged while the settlement was running; the bus delivers it again.
+    await runWorkers(deps);
+    expect((await getPaymentSummary(deps, renter, { bookingId })).refunded).toBe(10_000);
+  });
 });
