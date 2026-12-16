@@ -1,0 +1,98 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { getBill } from '../src/api/bill';
+import { getBooking } from '../src/api/bookings';
+import { getPaymentSummary, settleBooking } from '../src/api/payments';
+import { chargeDamage, createTestEnv, deliverWebhooks, lender, renter, returnedBooking, runScheduledJobs, runWorkers, type TestDeps } from '../src/dev/scenario';
+import { isAppError } from '../src/shared/errors';
+
+let deps: TestDeps;
+let close: () => Promise<void>;
+beforeAll(async () => ({ deps, close } = await createTestEnv()));
+afterAll(() => close());
+
+const code = (p: Promise<unknown>) => p.then(() => 'ok', (e) => (isAppError(e) ? e.code : String(e)));
+const terms = { pricePerDay: 20_000, shippingFee: 5_000, deposit: 100_000 };
+
+/** Everything the deployed app does on its own: webhooks, the bus, and the hourly jobs. */
+async function settleDown(): Promise<void> {
+  for (let i = 0; i < 3; i += 1) {
+    await deliverWebhooks(deps);
+    await runWorkers(deps);
+  }
+  await runScheduledJobs(deps);
+  await deliverWebhooks(deps);
+  await runWorkers(deps);
+}
+
+/** No bill entry is lost: the renter ends up paying exactly the bill, and the settlement says so. */
+async function expectBillCollected(bookingId: string): Promise<void> {
+  const bill = await getBill(deps, lender, { bookingId });
+  const summary = await getPaymentSummary(deps, renter, { bookingId });
+  expect(summary.chargesTotal).toBe(bill.chargesTotal);
+  expect(summary.netPaid + summary.balanceDue).toBe(bill.chargesTotal);
+  expect(summary.settlement?.status).toBe(summary.balanceDue > 0 ? 'COMPLETED_BALANCE_DUE' : 'COMPLETED');
+}
+
+describe('a bill entry added while the booking is being settled', () => {
+  it('is refused with CONFLICT when the settlement has already read the bill (the production case)', async () => {
+    const { bookingId } = await returnedBooking(deps, terms);
+    // The lender taps Settle, then adds ฿200 damage while payment is still talking to the provider.
+    const release = deps.provider.cancelPaymentIntent.bind(deps.provider);
+    let lateEntry: Promise<string> | undefined;
+    deps.provider.cancelPaymentIntent = async (input) => {
+      lateEntry ??= code(chargeDamage(deps, bookingId, 20_000));
+      await lateEntry;
+      return release(input);
+    };
+    try {
+      await settleBooking(deps, lender, { bookingId });
+    } finally {
+      deps.provider.cancelPaymentIntent = release;
+    }
+    expect(await lateEntry).toBe('CONFLICT');
+    expect((await getBill(deps, lender, { bookingId })).byKind.DAMAGE).toBe(0);
+
+    await settleDown();
+    await expectBillCollected(bookingId);
+    expect((await getBooking(deps, lender, { bookingId })).phase).toBe('settled');
+  });
+
+  it('is collected when its transaction commits first, even if it was still open when Settle was tapped', async () => {
+    const { bookingId } = await returnedBooking(deps, terms);
+    // An entry's transaction holds the booking row and has not committed yet.
+    const entryTx = await deps.pool.connect();
+    try {
+      await entryTx.query('BEGIN');
+      await entryTx.query('SELECT 1 FROM bookings WHERE id = $1 FOR UPDATE', [bookingId]);
+      await entryTx.query(
+        `INSERT INTO bill_entries (booking_id, kind, amount, note, created_by, created_at) VALUES ($1, 'DAMAGE', 20000, 'in flight', $2, now())`,
+        [bookingId, lender.userId],
+      );
+      const settling = settleBooking(deps, lender, { bookingId });
+      await new Promise((r) => setTimeout(r, 100));
+      await entryTx.query('COMMIT');
+      const s = await settling;
+      expect(s.plan.chargesTotal).toBe(45_000);
+      expect(s.plan.steps.map((x) => [x.type, x.amount])).toEqual([['CAPTURE_HOLD', 20_000]]);
+    } finally {
+      entryTx.release();
+    }
+    await settleDown();
+    await expectBillCollected(bookingId);
+  });
+
+  it('races Settle and Add damage many times: every entry is either refused or collected', async () => {
+    for (let i = 0; i < 20; i += 1) {
+      const { bookingId } = await returnedBooking(deps, terms);
+      const jitter = () => new Promise((r) => setTimeout(r, Math.floor(Math.random() * 4)));
+      const [, added] = await Promise.all([
+        jitter().then(() => settleBooking(deps, lender, { bookingId })),
+        jitter().then(() => code(chargeDamage(deps, bookingId, 20_000))),
+      ]);
+      expect(['ok', 'CONFLICT']).toContain(added);
+      expect((await getBill(deps, lender, { bookingId })).byKind.DAMAGE).toBe(added === 'ok' ? 20_000 : 0);
+      await settleDown();
+      await expectBillCollected(bookingId);
+    }
+  });
+});
