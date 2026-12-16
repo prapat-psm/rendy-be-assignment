@@ -1,5 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getBooking, logActivity } from '../src/api/bookings';
+import { startPayment } from '../src/api/payments';
+import { applyPaymentIntent } from '../src/modules/payment/ledger.repository';
 import { acceptedBooking, createTestEnv, lender, payRent, renter, requestedBooking, runWorkers, type TestDeps } from '../src/dev/scenario';
 import { isAppError } from '../src/shared/errors';
 
@@ -10,6 +13,7 @@ afterAll(() => close());
 
 const outcome = (p: Promise<unknown>) => p.then(() => 'ok', (e) => (isAppError(e) ? e.code : String(e)));
 const failure = (p: Promise<unknown>) => p.then(() => null, (e: Error) => e);
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const history = async (bookingId: string) => (await getBooking(deps, lender, { bookingId })).activities.map((a) => a.type);
 
 describe('BE-2: a booking gets one decision', () => {
@@ -54,5 +58,26 @@ describe('BE-2: a booking gets one decision', () => {
       expect(results.sort()).toEqual(['CONFLICT', 'ok']);
       expect((await history(bookingId)).filter((t) => t === 'accept' || t === 'decline')).toHaveLength(1);
     }
+  });
+
+  it('refuses a renter cancel while the rent payment is being recorded at the same moment', async () => {
+    const { bookingId } = await acceptedBooking(deps, { pricePerDay: 20_000 });
+    const started = await startPayment(deps, renter, { bookingId, purpose: 'RENT', requestId: randomUUID() });
+    const pi = await deps.provider.completeCheckout(started.intentId);
+    deps.provider.takeEvents();
+
+    // Payment is recording the rent: it holds the booking FOR SHARE and has written the PAYMENT entry, not committed yet.
+    const payment = await deps.pool.connect();
+    try {
+      await payment.query('BEGIN');
+      await applyPaymentIntent(payment, pi, pi.created);
+      const cancel = outcome(logActivity(deps, renter, { bookingId, type: 'cancel' }));
+      await sleep(150);
+      await payment.query('COMMIT');
+      expect(await cancel).toBe('FORBIDDEN');
+    } finally {
+      payment.release();
+    }
+    expect(await history(bookingId)).toEqual(['request', 'accept']);
   });
 });
