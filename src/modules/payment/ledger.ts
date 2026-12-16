@@ -63,10 +63,27 @@ export function factsFromIntent(pi: IntentSnapshot, opts: { holdKnown: boolean }
 
 export type RefundSnapshot = { id: string; paymentIntentId: string; status: string; amount: Satang };
 
-/** Facts proven by a Refund, given what was captured on its PaymentIntent and the platform fee taken on it. */
-export function factsFromRefund(refund: RefundSnapshot, charge: { captured: Satang; fee: Satang }, opts: { refundKnown: boolean }): LedgerFact[] {
+/**
+ * The charge a refund is on: what was captured and the fee taken, plus the refunds already live on it (recorded, not
+ * reversed, this one excluded) and the fee they returned.
+ */
+export type RefundCharge = { captured: Satang; fee: Satang; refundedSoFar?: Satang; feeReturnedSoFar?: Satang };
+
+/**
+ * The fee the provider returns with a refund: a proportional share rounded down, except that the refund that fully
+ * refunds the charge returns whatever fee remains.
+ */
+export function feeReturnedByRefund(charge: RefundCharge, amount: Satang): Satang {
+  const refundedSoFar = charge.refundedSoFar ?? 0;
+  const feeReturnedSoFar = charge.feeReturnedSoFar ?? 0;
+  if (charge.captured > 0 && refundedSoFar + amount >= charge.captured) return Math.max(0, charge.fee - feeReturnedSoFar);
+  return proportionalFee(charge.fee, charge.captured, amount);
+}
+
+/** Facts proven by a Refund, given the charge it is on. */
+export function factsFromRefund(refund: RefundSnapshot, charge: RefundCharge, opts: { refundKnown: boolean }): LedgerFact[] {
   const base = { objectId: refund.id, intentId: refund.paymentIntentId };
-  const feeBack = proportionalFee(charge.fee, charge.captured, refund.amount);
+  const feeBack = feeReturnedByRefund(charge, refund.amount);
   if (refund.status === 'succeeded' || refund.status === 'pending') {
     // The provider takes the money back from the lender when the refund is created; pending counts, and is reversed if it fails.
     return refund.amount > 0 ? [{ ...base, kind: 'REFUND', amount: refund.amount, platformFee: feeBack }] : [];

@@ -153,7 +153,13 @@ export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, ref
   const refundKnown = entries.some((e) => e.kind === 'REFUND' && e.objectId === refund.id);
   if (captured === 0 && !refundKnown) return { status: 'capture_pending' };
 
-  let facts = factsFromRefund(refund, { captured, fee }, { refundKnown });
+  // Refunds already live on the charge, this one excluded: recorded and not reversed.
+  const reversed = new Set(entries.filter((e) => e.kind === 'REFUND_REVERSED').map((e) => e.objectId));
+  const live = entries.filter((e) => e.kind === 'REFUND' && e.objectId !== refund.id && !reversed.has(e.objectId));
+  const refundedSoFar = live.reduce((s, e) => s + e.amount, 0);
+  const feeReturnedSoFar = live.reduce((s, e) => s + e.platformFee, 0);
+
+  let facts = factsFromRefund(refund, { captured, fee, refundedSoFar, feeReturnedSoFar }, { refundKnown });
   if (providerFee !== undefined) facts = facts.map((f) => (f.kind === 'REFUND' ? { ...f, platformFee: providerFee } : f));
   const inserted = await recordFacts(tx, charge, facts, new Date(at * 1000));
 
