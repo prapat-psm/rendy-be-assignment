@@ -77,17 +77,21 @@ export async function logActivity(deps: Deps, ctx: Ctx, input: { bookingId: stri
 
   const rule = ACTIVITY_RULES[type];
   if (!rule.actors.includes(role)) forbidden(`A ${role.toLowerCase()} cannot ${type} a booking`);
-  const phase = bookingPhase((await repo.listActivities(deps.pool, booking.id)).map((a) => a.type));
-  if (!fitsPhase(rule, phase)) {
-    if (ENDED_PHASES.includes(phase)) conflict(`This booking has already ended (${phase})`);
-    conflict(`This booking is ${phase.replace('_', ' ')} now; you cannot ${type.replace('_', ' ')} it`);
-  }
-  if (type === 'cancel' && role === 'RENTER') {
-    // Once the rent is paid only the lender may cancel (they refund the renter).
-    if ((await repo.paidAmount(deps.pool, booking.id)) > 0) forbidden('This booking is paid; ask the lender to cancel it');
-  }
 
   return withTransaction(deps.pool, async (tx) => {
+    // Decide on the booking as it is now: lock it, then read its history. Two changes to one booking take turns here,
+    // and the second sees what the first wrote.
+    await repo.lockBooking(tx, booking.id);
+    const phase = bookingPhase((await repo.listActivities(tx, booking.id)).map((a) => a.type));
+    if (!fitsPhase(rule, phase)) {
+      if (ENDED_PHASES.includes(phase)) conflict(`This booking has already ended (${phase})`);
+      conflict(`This booking is ${phase.replace('_', ' ')} now; you cannot ${type.replace('_', ' ')} it`);
+    }
+    if (type === 'cancel' && role === 'RENTER') {
+      // Once the rent is paid only the lender may cancel (they refund the renter).
+      if ((await repo.paidAmount(deps.pool, booking.id)) > 0) forbidden('This booking is paid; ask the lender to cancel it');
+    }
+
     const at = deps.clock.now();
     const activity = await repo.insertActivity(tx, { bookingId: booking.id, type, actorId: ctx.userId, actorRole: role, note: input.note ?? null, at });
     if (rule.topic) {
