@@ -1,0 +1,73 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { getPaymentSummary, settleBooking } from '../src/api/payments';
+import { handleProviderWebhook } from '../src/api/webhooks';
+import { chargeDamage, createTestEnv, deliverWebhooks, lender, renter, returnedBooking, runScheduledJobs, runWorkers, type TestDeps } from '../src/dev/scenario';
+import { ledgerOf } from '../src/modules/payment/ledger.repository';
+
+// BE-3: after a partial capture the provider (with our account configuration) sends its own Refund object for the
+// uncaptured part of the hold, 71 s later and without our metadata. It must not count as money refunded.
+
+let deps: TestDeps;
+let close: () => Promise<void>;
+beforeAll(async () => ({ deps, close } = await createTestEnv()));
+afterAll(() => close());
+
+const outsideRefunds = async (bookingId: string) =>
+  (await deps.pool.query('SELECT amount FROM outside_refunds WHERE booking_id = $1', [bookingId])).rows.map((r) => r.amount);
+
+async function deductedBooking() {
+  const booking = await returnedBooking(deps, { pricePerDay: 20_000, shippingFee: 5_000, deposit: 100_000 });
+  await chargeDamage(deps, booking.bookingId, 30_000);
+  const s = await settleBooking(deps, lender, { bookingId: booking.bookingId });
+  expect([s.status, s.outcome?.balanceDue]).toEqual(['COMPLETED', 0]);
+  return booking;
+}
+
+async function expectDeducted(bookingId: string) {
+  const summary = await getPaymentSummary(deps, renter, { bookingId });
+  expect(summary.message).toBe('The lender deducted ฿300.00 from your deposit. ฿700.00 was released to your card.');
+  expect([summary.chargesTotal, summary.paid, summary.refunded, summary.netPaid, summary.balanceDue]).toEqual([55_000, 55_000, 0, 55_000, 0]);
+  expect(summary.deposit).toEqual({ placed: 100_000, captured: 30_000, released: 70_000, held: 0 });
+  expect(summary.settlement).toMatchObject({ status: 'COMPLETED', balanceDue: 0 });
+  expect((await getPaymentSummary(deps, lender, { bookingId })).platformFee).toBe(2_500 + 3_000);
+  expect(await outsideRefunds(bookingId)).toEqual([]);
+}
+
+describe('the ticket: ฿300 deducted from a ฿1,000 deposit', () => {
+  it('the provider remainder refund arriving later is not extra damage, nor an outside refund', async () => {
+    const { bookingId, deposit } = await deductedBooking();
+    deps.clock.tick(71_000);
+    const delivered = await deliverWebhooks(deps);
+    expect(delivered.map((d) => d.status).every((s) => s === 200)).toBe(true);
+    expect(delivered.map((d) => d.event.type)).toContain('refund.created');
+    await runWorkers(deps);
+    await runScheduledJobs(deps);
+
+    await expectDeducted(bookingId);
+    const kinds = (await ledgerOf(deps.pool, bookingId)).filter((e) => e.intentId === deposit!.intentId).map((e) => [e.kind, e.amount]);
+    expect(kinds).toEqual(expect.arrayContaining([['HOLD_CAPTURED', 30_000], ['HOLD_RELEASED', 70_000], ['HOLD_REMAINDER_REFUND', 70_000]]));
+    expect(kinds.some(([k]) => k === 'REFUND')).toBe(false);
+    expect([...deps.provider.intents.values()].filter((pi) => pi.metadata.purpose === 'BALANCE')).toEqual([]);
+  });
+
+  it('works with webhooks newest first and delivered twice', async () => {
+    const { bookingId } = await deductedBooking();
+    const events = deps.provider.takeEvents();
+    for (const event of [...events].reverse()) await handleProviderWebhook(deps, event);
+    for (const event of events) await handleProviderWebhook(deps, event);
+    await runScheduledJobs(deps);
+    await expectDeducted(bookingId);
+  });
+});
+
+describe('other refunds on a partly captured deposit', () => {
+  it('a dashboard refund on the captured part is still an outside refund', async () => {
+    const { bookingId, deposit } = await deductedBooking();
+    await deliverWebhooks(deps);
+    deps.clock.tick(3_600_000);
+    await deps.provider.dashboardRefund(deposit!.intentId, 30_000);
+    await deliverWebhooks(deps);
+    expect(await outsideRefunds(bookingId)).toEqual([30_000]);
+    expect((await getPaymentSummary(deps, lender, { bookingId })).refunded).toBe(30_000);
+  });
+});
