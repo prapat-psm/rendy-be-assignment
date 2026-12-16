@@ -68,4 +68,21 @@ describe('platform fee returned on refunds (BE-4)', () => {
     expect(await providerFeeKept(intentId)).toBe(667);
     expect(await ledgerFeeKept(bookingId)).toBe(667);
   });
+
+  it("if the provider can't say what fee it returned, our refund is still recorded, using the provider's rule", async () => {
+    const { bookingId, chargeId, intentId } = await paidBooking(10_001);
+    await refund(bookingId, chargeId, 3_333);
+    const read = deps.provider.refundFeeReturned;
+    deps.provider.refundFeeReturned = async () => {
+      throw new Error('provider unavailable');
+    };
+    try {
+      await refund(bookingId, chargeId, 6_668);
+    } finally {
+      deps.provider.refundFeeReturned = read;
+    }
+    await deliverWebhooks(deps);
+    expect(await providerFeeKept(intentId)).toBe(0);
+    expect(await ledgerFeeKept(bookingId)).toBe(0);
+  });
 });

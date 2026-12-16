@@ -138,8 +138,8 @@ export type RefundApplication =
   | { status: 'ignored' };
 
 /**
- * Records a Refund. `providerFee` is the platform fee the provider says it gave back, read before the transaction; it is
- * passed for refunds made outside the app, whose fee we did not choose.
+ * Records a Refund. `providerFee` is the platform fee the provider says it gave back with it, read before the transaction
+ * (`providerFeeReturned`). Without it the provider's rule is applied to the refunds the ledger already has.
  */
 export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, refund: Refund, at: number, providerFee?: Satang): Promise<RefundApplication> {
   if (!refund.paymentIntentId) return { status: 'ignored' };
@@ -172,4 +172,21 @@ export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, ref
     logger.warn('refund made outside the app', { refundId: refund.id, bookingId: charge.bookingId, amount: refund.amount });
   }
   return { status: 'applied', bookingId: charge.bookingId, inserted };
+}
+
+/**
+ * The platform fee the provider says it returned with a refund, read before recording it: which refund emptied the charge
+ * depends on the order refunds reached the provider, which the ledger cannot always know. With `fallback` a failed read
+ * gives `undefined` (the ledger then applies the provider's rule) instead of throwing, for use right after our own
+ * refund, when the money has already moved and the refund must be recorded anyway.
+ */
+export async function providerFeeReturned(deps: Pick<Deps, 'provider'>, refund: Refund, opts: { fallback?: boolean } = {}): Promise<Satang | undefined> {
+  if (refund.status !== 'succeeded' && refund.status !== 'pending') return undefined;
+  try {
+    return await deps.provider.refundFeeReturned(refund.id);
+  } catch (err) {
+    if (!opts.fallback) throw err;
+    logger.warn('could not read the fee returned with a refund; applying the provider rule', { refundId: refund.id, error: String(err) });
+    return undefined;
+  }
 }
