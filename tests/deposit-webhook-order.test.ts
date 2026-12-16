@@ -81,3 +81,33 @@ describe('deposit webhooks of the same second, in any order', () => {
     expect(await depositLabel(bookingId)).toBe('Deposit held');
   });
 });
+
+describe('deposits already stuck before the fix', () => {
+  /** Puts the projection where the old rule left it: processing, at the same second as the hold. */
+  async function stuckInProcessing() {
+    const { bookingId, intentId, events } = await depositCheckedOut();
+    for (const e of [...events].reverse()) await handleProviderWebhook(deps, e);
+    await deps.pool.query(`UPDATE payment_charges SET status = 'processing' WHERE intent_id = $1`, [intentId]);
+    expect(await depositLabel(bookingId)).toBe('Payment processing');
+    return { bookingId, intentId };
+  }
+
+  it('settlement asks the provider and captures the damage from the hold', async () => {
+    const { bookingId } = await stuckInProcessing();
+    const s = await returnAndSettleWithDamage(bookingId, 30_000);
+    expect(s.plan.steps.map((x) => [x.type, x.amount])).toEqual([['CAPTURE_HOLD', 30_000]]);
+    expect([s.status, s.outcome?.balanceDue]).toEqual(['COMPLETED', 0]);
+    // Checked before the provider's remainder refund is delivered; that one is BE-3's.
+    expect((await getPaymentSummary(deps, renter, { bookingId })).message).toBe(
+      'The lender deducted ฿300.00 from your deposit. ฿700.00 was released to your card.',
+    );
+  });
+
+  it('cancelling the booking releases the hold', async () => {
+    const { bookingId, intentId } = await stuckInProcessing();
+    await logActivity(deps, lender, { bookingId, type: 'cancel', note: 'item broke before pickup' });
+    await runWorkers(deps);
+    expect(deps.provider.intents.get(intentId)?.status).toBe('canceled');
+    expect(await depositLabel(bookingId)).toBe('Cancelled');
+  });
+});
