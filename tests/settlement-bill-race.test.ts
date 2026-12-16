@@ -159,19 +159,41 @@ describe('a lost or repeated bus message', () => {
     await expectBillCollected(bookingId);
   });
 
-  it('collects an entry lost before this fix (bill above what the settlement priced) in the hourly job', async () => {
+  it('reports, but does not charge, an entry lost before this fix: back-billing is a decision for people', async () => {
     const { bookingId } = await returnedBooking(deps, terms);
     await settleBooking(deps, lender, { bookingId });
     await settleDown();
-    // What production has today: an entry that slipped in after the settlement read the bill.
+    // What production has today: a settlement written before BE-5 (no outcome.chargesTotal) and an entry that slipped
+    // in after it read the bill.
+    await deps.pool.query(`UPDATE settlements SET outcome = outcome - 'chargesTotal' WHERE booking_id = $1`, [bookingId]);
     await deps.pool.query(
       `INSERT INTO bill_entries (booking_id, kind, amount, note, created_by, created_at) VALUES ($1, 'DAMAGE', 20000, 'lost entry', $2, now())`,
       [bookingId, lender.userId],
     );
-    await runScheduledJobs(deps);
+    const jobs = await runScheduledJobs(deps);
     const summary = await getPaymentSummary(deps, renter, { bookingId });
-    expect([summary.settlement?.status, summary.balanceDue]).toEqual(['COMPLETED_BALANCE_DUE', 20_000]);
-    await expectBillCollected(bookingId);
+    expect([summary.settlement?.status, summary.balanceDue]).toEqual(['COMPLETED', 0]);
+    expect(jobs.legacyBillsToReview).toContainEqual({ bookingId, pricedTotal: 25_000, chargesTotal: 45_000 });
+  });
+
+  it('counts a booking busy with another money operation as skipped, not as an error', async () => {
+    const bookingId = await settledWithDamage();
+    await lower(bookingId, 10_000);
+    await drainOutbox(deps);
+    deps.bus.dropPending((m) => m.key === bookingId);
+    const other = await deps.pool.connect();
+    try {
+      await other.query('SELECT pg_advisory_lock(hashtext($1))', [`money:${bookingId}`]);
+      const jobs = await runScheduledJobs(deps);
+      expect(jobs.errors).toBe(0);
+      expect(jobs.skipped).toBeGreaterThanOrEqual(1);
+    } finally {
+      await other.query('SELECT pg_advisory_unlock(hashtext($1))', [`money:${bookingId}`]);
+      other.release();
+    }
+    await runScheduledJobs(deps);
+    await deliverWebhooks(deps);
+    expect((await getPaymentSummary(deps, renter, { bookingId })).refunded).toBe(10_000);
   });
 
   it('refunds once when the message is delivered three times at the same moment', async () => {
