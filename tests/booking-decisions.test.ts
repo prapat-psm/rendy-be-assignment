@@ -43,4 +43,16 @@ describe('BE-2: a booking gets one decision', () => {
     expect(err?.message).toMatch(/already ended/i);
     expect(await history(bookingId)).toEqual(['request', 'accept', 'cancel']);
   });
+
+  it('lets only one of two co-hosts racing approve and decline win', async () => {
+    for (let round = 0; round < 5; round++) {
+      const { bookingId } = await requestedBooking(deps, { pricePerDay: 20_000 });
+      const results = await Promise.all([
+        outcome(logActivity(deps, lender, { bookingId, type: 'accept' })),
+        outcome(logActivity(deps, lender, { bookingId, type: 'decline' })),
+      ]);
+      expect(results.sort()).toEqual(['CONFLICT', 'ok']);
+      expect((await history(bookingId)).filter((t) => t === 'accept' || t === 'decline')).toHaveLength(1);
+    }
+  });
 });
