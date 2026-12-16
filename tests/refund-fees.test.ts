@@ -53,4 +53,19 @@ describe('platform fee returned on refunds (BE-4)', () => {
     expect(await providerFeeKept(intentId)).toBe(1_000);
     expect(await ledgerFeeKept(bookingId)).toBe(1_000);
   });
+
+  it('refund webhooks that arrive newest first are recorded with the fee the provider returned', async () => {
+    const { bookingId, intentId } = await paidBooking(10_001);
+    // Two of our refunds whose own recording never ran (say the process died right after the provider call).
+    const metadata = { lendlotRequestedBy: lender.userId };
+    await deps.provider.createRefund({ intentId, amount: 3_333, metadata }); // returns 333
+    const last = await deps.provider.createRefund({ intentId, amount: 6_668, metadata }); // empties the charge: returns 667
+    await deliverWebhooks(deps, { order: 'reverse' });
+    expect(await ledgerFeeKept(bookingId)).toBe(0);
+
+    await deps.provider.failRefund(last.id);
+    await deliverWebhooks(deps);
+    expect(await providerFeeKept(intentId)).toBe(667);
+    expect(await ledgerFeeKept(bookingId)).toBe(667);
+  });
 });
