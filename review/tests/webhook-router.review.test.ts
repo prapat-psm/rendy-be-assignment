@@ -6,7 +6,15 @@
  * The tests now pin the observed wrong behaviour, so they stay green and document exactly what the old code does.
  * When a finding is fixed, its test goes red: replace its assertions with the `should:` line.
  *
- * Run: npx vitest run --config review/vitest.config.ts   (no database needed)
+ * A green run here therefore CONFIRMS THE BUGS; it does not mean the code is correct. Every describe block that pins
+ * a bug is named "BUG pinned: ..." so the report says so. The RED run (correct expectations, 17 failures) is kept in
+ * review/tests/RED-run.txt.
+ *
+ * Limits: the legacy db is an in-memory fake, not Postgres. It reproduces Prisma's query semantics (undefined in a
+ * where is ignored) and lets concurrent requests interleave at every await, which is enough to show that the code has
+ * no transaction, lock or unique key. It does not model real isolation levels or lock timing.
+ *
+ * Run: npm run test:review   (no database needed)
  */
 import { beforeEach, describe, expect, it } from 'vitest';
 import { platformFeeBaht, WalletService } from '../webhook-router';
@@ -27,7 +35,7 @@ describe('harness sanity: the happy path works, so the reproductions below are n
   });
 });
 
-describe('F1 signature check fails open', () => {
+describe('BUG pinned: F1 signature check fails open', () => {
   beforeEach(() => seed(2500));
   it('with WEBHOOK_SECRET unset, an unsigned forged success credits the lender', async () => {
     // should: status is not 200 and no payout is created
@@ -45,7 +53,7 @@ describe('F1 signature check fails open', () => {
   });
 });
 
-describe('F2 lender credited the stored amount, not the amount received', () => {
+describe('BUG pinned: F2 lender credited the stored amount, not the amount received', () => {
   it('฿300 captured from a ฿1,000 deposit credits the lender ฿900', async () => {
     // should: ฿270 (฿300 - 10%)
     seed(1000, 'pi_dep');
@@ -60,7 +68,7 @@ describe('F2 lender credited the stored amount, not the amount received', () => 
   });
 });
 
-describe('F3 check-then-act idempotency', () => {
+describe('BUG pinned: F3 check-then-act idempotency', () => {
   beforeEach(() => seed(2500));
   it('charge.succeeded and payment_intent.succeeded at the same moment credit ฿2,250 twice', async () => {
     // should: ฿2,250 once
@@ -69,7 +77,7 @@ describe('F3 check-then-act idempotency', () => {
   });
 });
 
-describe('F4 every error answers 200', () => {
+describe('BUG pinned: F4 every error answers 200', () => {
   beforeEach(() => seed(2500));
   it('a DB error creating the payout is acknowledged, and the redelivery is skipped: the lender is never credited', async () => {
     // should: first answer is not 200, and the redelivery credits ฿2,250
@@ -87,7 +95,7 @@ describe('F4 every error answers 200', () => {
   });
 });
 
-describe('F5 charge.refunded records the cumulative amount', () => {
+describe('BUG pinned: F5 charge.refunded records the cumulative amount', () => {
   it('refunds of ฿33.33, ฿33.33 and ฿33.35 on a ฿100.01 payment debit the lender ฿200.00', async () => {
     // should: ฿90.01 in total (each refund net of the fee the provider returns with it)
     seed(100.01);
@@ -107,7 +115,7 @@ describe('F5 charge.refunded records the cumulative amount', () => {
   });
 });
 
-describe('F6 undefined in a Prisma where matches any row', () => {
+describe('BUG pinned: F6 undefined in a Prisma where matches any row', () => {
   it("a platform payout (no account field) of ฿500,000 is booked as the lender's withdrawal", async () => {
     // should: no payoutRequest for the lender
     seed(2500);
@@ -126,7 +134,7 @@ describe('F6 undefined in a Prisma where matches any row', () => {
   });
 });
 
-describe('F7 a decline is treated as final', () => {
+describe('BUG pinned: F7 a decline is treated as final', () => {
   it('first card declined, second card succeeds: payment stays FAILED and the lender is never credited', async () => {
     // should: SUCCESS and ฿2,250 credited
     seed(2500);
@@ -137,7 +145,7 @@ describe('F7 a decline is treated as final', () => {
   });
 });
 
-describe('F8 payout webhooks', () => {
+describe('BUG pinned: F8 payout webhooks', () => {
   it('payout.paid then payout.failed: the failure is ignored and ฿5,000 stays withdrawn', async () => {
     // should: status FAILED, withdrawn ฿0
     seed(2500);
@@ -155,7 +163,7 @@ describe('F8 payout webhooks', () => {
   });
 });
 
-describe('F9 float baht, fee rounded half up', () => {
+describe('BUG pinned: F9 float baht, fee rounded half up', () => {
   it('fee on ฿100.05 is ฿10.01', () => {
     // should: ฿10.00 (10% rounded down)
     expect(platformFeeBaht(100.05)).toBe(10.01);
@@ -166,7 +174,7 @@ describe('F9 float baht, fee rounded half up', () => {
   });
 });
 
-describe('F10 wallet clamps hide debt', () => {
+describe('BUG pinned: F10 wallet clamps hide debt', () => {
   it('earn ฿900, withdraw ฿900, refund ฿1,000: wallet shows ฿0 available and ฿0 earnings', async () => {
     // should: a negative balance the next earnings must cover
     seed(1000);
@@ -180,3 +188,37 @@ describe('F10 wallet clamps hide debt', () => {
     expect(wallet().totalEarnings).toBe(0);
   });
 });
+
+describe('BUG pinned: F8 payout.failed before payout.paid (from review)', () => {
+  it('payout.failed then payout.paid: the payout stays FAILED and the ฿5,000 that left is never counted as withdrawn', async () => {
+    // should: status COMPLETED, withdrawn ฿5,000
+    seed(2500);
+    await post(payoutEvent('payout.failed', 'po_1', 500000, 'acct_lender'));
+    await post(payoutEvent('payout.paid', 'po_1', 500000, 'acct_lender'));
+    expect(store.rows('payoutRequest').map((p) => p.status)).toEqual(['FAILED']);
+    expect(wallet().withdrawnAmount).toBe(0);
+  });
+});
+
+describe('checked, not a bug: F5 charge.refunded before payment_intent.succeeded (from review)', () => {
+  it('the wallet ends the same in either order, because recalculation subtracts every REFUND row for the lender', async () => {
+    const run = async (refundFirst: boolean) => {
+      seed(1000);
+      const success = piSucceeded('pi_1', 100000);
+      const refund = chargeEvent('charge.refunded', 'pi_1', { amount: 100000, amount_refunded: 30000 });
+      if (refundFirst) {
+        await post(refund);
+        await post(success);
+      } else {
+        await post(success);
+        await post(refund);
+      }
+      ageAllRows(30);
+      await WalletService.recalculateWalletBalance(LENDER);
+      return [sum(payouts()), sum(refunds()), wallet().totalEarnings, wallet().availableBalance];
+    };
+    expect(await run(true)).toEqual(await run(false));
+    expect(await run(true)).toEqual([900, 300, 600, 600]);
+  });
+});
+
