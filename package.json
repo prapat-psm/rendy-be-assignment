@@ -12,7 +12,8 @@
     "migrate": "tsx scripts/migrate.ts",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:review": "vitest run --config review/vitest.config.ts"
   },
   "dependencies": {
     "pg": "^8.13.1"
