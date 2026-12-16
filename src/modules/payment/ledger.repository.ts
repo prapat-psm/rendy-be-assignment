@@ -3,7 +3,7 @@ import type { PoolClient, Queryable } from '../../infra/db/pool';
 import { logger } from '../../infra/logger';
 import type { PaymentIntent, Refund } from '../../infra/provider/types';
 import type { Satang } from '../../shared/money';
-import { bookingMoney, factsFromIntent, factsFromRefund, type BookingMoney, type LedgerEntry, type LedgerFact, type LedgerKind } from './ledger';
+import { bookingMoney, factsFromIntent, factsFromRefund, holdRemainderFact, isHoldRemainderRefund, type BookingMoney, type LedgerEntry, type LedgerFact, type LedgerKind } from './ledger';
 import { isOutsideRefund } from './refund-origin';
 import { shouldApplyStatus, statusRank } from './status';
 
@@ -84,8 +84,9 @@ export async function lastLedgerId(db: Queryable, bookingId: string): Promise<nu
   return Number(rows[0]?.id ?? 0);
 }
 
+/** The ledger knows this Refund: as money returned, or as the provider's record of a released hold remainder. */
 export async function isRefundBooked(db: Queryable, refundId: string): Promise<boolean> {
-  const { rowCount } = await db.query(`SELECT 1 FROM ledger_entries WHERE kind = 'REFUND' AND object_id = $1`, [refundId]);
+  const { rowCount } = await db.query(`SELECT 1 FROM ledger_entries WHERE kind IN ('REFUND', 'HOLD_REMAINDER_REFUND') AND object_id = $1`, [refundId]);
   return (rowCount ?? 0) > 0;
 }
 
@@ -152,6 +153,12 @@ export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, ref
   const fee = taken.reduce((s, e) => s + e.platformFee, 0);
   const refundKnown = entries.some((e) => e.kind === 'REFUND' && e.objectId === refund.id);
   if (captured === 0 && !refundKnown) return { status: 'capture_pending' };
+
+  if (!refundKnown && isHoldRemainderRefund(refund, entries)) {
+    // Not money back to the renter: the released part of a partial capture, already in the ledger as HOLD_RELEASED.
+    const inserted = await recordFacts(tx, charge, [holdRemainderFact(refund)], new Date(at * 1000));
+    return { status: 'applied', bookingId: charge.bookingId, inserted };
+  }
 
   let facts = factsFromRefund(refund, { captured, fee }, { refundKnown });
   if (providerFee !== undefined) facts = facts.map((f) => (f.kind === 'REFUND' ? { ...f, platformFee: providerFee } : f));
