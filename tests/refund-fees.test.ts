@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { logger } from '../src/infra/logger';
 import { getPaymentSummary, refundRenter } from '../src/api/payments';
+import { handleProviderWebhook } from '../src/api/webhooks';
 import { acceptedBooking, createTestEnv, deliverWebhooks, lender, payRent, type TestDeps } from '../src/dev/scenario';
 
 let deps: TestDeps;
@@ -111,5 +113,35 @@ describe('platform fee returned on refunds (BE-4)', () => {
         expect(await ledgerFeeKept(bookingId), `price ${price}, step ${step}`).toBe(await providerFeeKept(intentId));
       }
     }
+  });
+
+  it('refund and failure webhooks delivered twice change nothing the second time', async () => {
+    const { bookingId, chargeId, intentId } = await paidBooking(10_001);
+    await refund(bookingId, chargeId, 3_333);
+    const last = await refund(bookingId, chargeId, 6_668);
+    await deps.provider.failRefund(last.refundId);
+    const events = deps.provider.takeEvents();
+    // The same events twice, the second time under new event ids so the per-event dedup does not hide anything.
+    for (const round of [1, 2]) {
+      for (const event of events) await handleProviderWebhook(deps, { ...event, id: `${event.id}_${round}` });
+    }
+    expect(await providerFeeKept(intentId)).toBe(667);
+    expect(await ledgerFeeKept(bookingId)).toBe(667);
+  });
+
+  it('warns when the ledger already shows more fee returned than was taken, instead of hiding it', async () => {
+    const { bookingId, chargeId, intentId } = await paidBooking(10_001);
+    await refund(bookingId, chargeId, 3_333);
+    // A refund recorded wrongly in the past (say by the old rule): 1 satang more fee than the provider returned.
+    await deps.pool.query(`UPDATE ledger_entries SET platform_fee = platform_fee + 668 WHERE intent_id = $1 AND kind = 'REFUND'`, [intentId]);
+    const warn = vi.spyOn(logger, 'warn');
+    const read = vi.spyOn(deps.provider, 'refundFeeReturned').mockRejectedValue(new Error('provider unavailable'));
+    try {
+      await refund(bookingId, chargeId, 6_668);
+    } finally {
+      read.mockRestore();
+      warn.mockRestore();
+    }
+    expect(warn).toHaveBeenCalledWith('ledger shows more platform fee returned than taken', expect.objectContaining({ intentId }));
   });
 });
