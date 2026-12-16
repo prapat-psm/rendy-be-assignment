@@ -72,6 +72,19 @@ describe('other refunds on a partly captured deposit', () => {
     await expectDeducted(bookingId);
   });
 
+  it('a remainder that arrives pending and then succeeded is recorded once', async () => {
+    const { bookingId, deposit } = await deductedBooking();
+    deps.provider.takeEvents();
+    const rest = [...deps.provider.refunds.values()].find((r) => r.paymentIntentId === deposit!.intentId)!;
+    const pending = deps.provider.emitWebhook('refund.created', { ...rest, status: 'pending' }, { created: rest.created });
+    const succeeded = deps.provider.emitWebhook('refund.updated', rest, { created: rest.created + 5 });
+    expect((await handleProviderWebhook(deps, pending)).status).toBe(200);
+    expect((await handleProviderWebhook(deps, succeeded)).status).toBe(200);
+    await runScheduledJobs(deps);
+    await expectDeducted(bookingId);
+    expect((await ledgerOf(deps.pool, bookingId)).filter((e) => e.kind === 'HOLD_REMAINDER_REFUND')).toHaveLength(1);
+  });
+
   it('a dashboard refund on the captured part is still an outside refund', async () => {
     const { bookingId, deposit } = await deductedBooking();
     await deliverWebhooks(deps);

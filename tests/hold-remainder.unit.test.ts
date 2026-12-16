@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { bookingMoney, holdRemainderFact, isHoldRemainderRefund, type LedgerEntry, type LedgerFact } from '../src/modules/payment/ledger';
+import { bookingMoney, HOLD_REMAINDER_WINDOW_SECONDS, holdRemainderFact, isHoldRemainderRefund, type LedgerEntry, type LedgerFact } from '../src/modules/payment/ledger';
 
 const T = 1_772_420_400; // capture time, whole seconds
 let n = 0;
@@ -21,7 +21,7 @@ const remainder = { id: 're_rest', paymentIntentId: 'pi_h', status: 'succeeded',
 describe('isHoldRemainderRefund', () => {
   it('recognises the provider refund for the released part of a partial capture', () => {
     expect(isHoldRemainderRefund(remainder, partlyCaptured)).toBe(true);
-    expect(isHoldRemainderRefund({ ...remainder, created: T + 71 }, partlyCaptured)).toBe(true);
+    expect(isHoldRemainderRefund({ ...remainder, created: T + 30 }, partlyCaptured)).toBe(true);
   });
 
   it('a refund of ours is never the remainder', () => {
@@ -32,6 +32,31 @@ describe('isHoldRemainderRefund', () => {
   it('a different amount, or a refund long after the capture, is an outside refund', () => {
     expect(isHoldRemainderRefund({ ...remainder, amount: 10_000 }, partlyCaptured)).toBe(false);
     expect(isHoldRemainderRefund({ ...remainder, created: T + 3_600 }, partlyCaptured)).toBe(false);
+  });
+
+  it('the window around the capture is 60 s either side, inclusive', () => {
+    expect(HOLD_REMAINDER_WINDOW_SECONDS).toBe(60);
+    expect(isHoldRemainderRefund({ ...remainder, created: T + 60 }, partlyCaptured)).toBe(true);
+    expect(isHoldRemainderRefund({ ...remainder, created: T + 61 }, partlyCaptured)).toBe(false);
+    // our record of the capture can be a few seconds after the provider made the remainder in the same call
+    expect(isHoldRemainderRefund({ ...remainder, created: T - 60 }, partlyCaptured)).toBe(true);
+    expect(isHoldRemainderRefund({ ...remainder, created: T - 61 }, partlyCaptured)).toBe(false);
+  });
+
+  it('known limitation: a dashboard refund of exactly the released amount within the window is taken for the remainder', () => {
+    // Only possible when captured >= released (deposit at most twice the deduction). It is logged with a warning.
+    const half = [
+      entry({ kind: 'HOLD_PLACED', objectId: 'pi_h', amount: 60_000, at: T - 86_400 }),
+      entry({ kind: 'HOLD_CAPTURED', objectId: 'pi_h', amount: 30_000, platformFee: 3_000 }),
+      entry({ kind: 'HOLD_RELEASED', objectId: 'pi_h', amount: 30_000 }),
+    ];
+    expect(isHoldRemainderRefund({ ...remainder, amount: 30_000, created: T + 30 }, half)).toBe(true);
+  });
+
+  it('a failed or cancelled refund is never taken for the remainder', () => {
+    expect(isHoldRemainderRefund({ ...remainder, status: 'pending' }, partlyCaptured)).toBe(true);
+    expect(isHoldRemainderRefund({ ...remainder, status: 'failed' }, partlyCaptured)).toBe(false);
+    expect(isHoldRemainderRefund({ ...remainder, status: 'canceled' }, partlyCaptured)).toBe(false);
   });
 
   it('needs the capture in the ledger, on a hold', () => {
