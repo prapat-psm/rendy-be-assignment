@@ -36,6 +36,17 @@ describe('shouldApplyStatus', () => {
     expect(shouldApplyStatus({ currentStatus: 'canceled', currentAt: 100, incomingStatus: 'requires_capture', incomingAt: 100, source: 'provider_read' })).toBe(false);
   });
 
+  it('a same-second decline arriving by webhook is not applied (accepted trade-off; the provider read before settle/cancel fixes it)', () => {
+    expect(shouldApplyStatus({ currentStatus: 'processing', currentAt: 100, incomingStatus: 'requires_payment_method', incomingAt: 100 })).toBe(false);
+  });
+
+  it('unknown statuses: in the same second a known status wins, an unknown one never does', () => {
+    expect(shouldApplyStatus({ currentStatus: 'something_new', currentAt: 100, incomingStatus: 'processing', incomingAt: 100 })).toBe(true);
+    expect(shouldApplyStatus({ currentStatus: 'processing', currentAt: 100, incomingStatus: 'something_new', incomingAt: 100 })).toBe(false);
+    expect(shouldApplyStatus({ currentStatus: 'something_new', currentAt: 100, incomingStatus: 'something_else', incomingAt: 100 })).toBe(false);
+    expect(shouldApplyStatus({ currentStatus: 'processing', currentAt: 100, incomingStatus: 'something_new', incomingAt: 101 })).toBe(true);
+  });
+
   it('ignores the same status again', () => {
     expect(shouldApplyStatus({ currentStatus: 'succeeded', currentAt: 100, incomingStatus: 'succeeded', incomingAt: 100 })).toBe(false);
   });

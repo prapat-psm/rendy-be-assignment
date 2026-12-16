@@ -134,4 +134,34 @@ describe('deposits already stuck before the fix', () => {
     const charges = await syncPendingDeposits(deps, bookingId);
     expect(charges.find((c) => c.intentId === intentId)?.status).toBe('requires_payment_method');
   });
+
+  it('a provider read does not stamp our clock as provider time, so a later webhook still applies', async () => {
+    const { bookingId, intentId } = await stuckInProcessing();
+    const stuckAt = Number((await deps.pool.query('SELECT status_at FROM payment_charges WHERE intent_id = $1', [intentId])).rows[0].status_at);
+    // Our projection says waiting for payment; the provider says processing when we read it, and our clock runs 5 s
+    // ahead of the provider's.
+    await deps.pool.query(`UPDATE payment_charges SET status = 'requires_payment_method' WHERE intent_id = $1`, [intentId]);
+    deps.provider.intents.get(intentId)!.status = 'processing';
+    deps.clock.tick(5_000);
+    await syncPendingDeposits(deps, bookingId);
+    expect(await depositLabel(bookingId)).toBe('Payment processing');
+    // The provider's requires_capture event is stamped by its own clock, 2 s after the stuck status, before our read time.
+    const pi = { ...deps.provider.intents.get(intentId)!, status: 'requires_capture' };
+    const res = await handleProviderWebhook(deps, deps.provider.emitWebhook('payment_intent.amount_capturable_updated', pi, { created: stuckAt + 2 }));
+    expect(res.status).toBe(200);
+    expect(await depositLabel(bookingId)).toBe('Deposit held');
+  });
+
+  it('cancel waits for the provider when it cannot be asked, and releases the hold on redelivery', async () => {
+    const { bookingId, intentId } = await stuckInProcessing();
+    const spy = vi.spyOn(deps.provider, 'retrievePaymentIntent').mockRejectedValueOnce(new Error('provider timeout'));
+    try {
+      await logActivity(deps, lender, { bookingId, type: 'cancel', note: 'item broke before pickup' });
+      await runWorkers(deps);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(deps.provider.intents.get(intentId)?.status).toBe('canceled');
+    expect(await depositLabel(bookingId)).toBe('Cancelled');
+  });
 });
