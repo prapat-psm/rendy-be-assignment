@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { logActivity } from '../src/api/bookings';
 import { getPaymentSummary, settleBooking, startPayment } from '../src/api/payments';
 import { handleProviderWebhook } from '../src/api/webhooks';
 import type { ProviderEvent } from '../src/infra/provider/types';
+import { syncPendingDeposits } from '../src/modules/payment/deposit-sync';
 import {
   acceptedBooking,
   chargeDamage,
@@ -109,5 +110,25 @@ describe('deposits already stuck before the fix', () => {
     await runWorkers(deps);
     expect(deps.provider.intents.get(intentId)?.status).toBe('canceled');
     expect(await depositLabel(bookingId)).toBe('Cancelled');
+  });
+
+  it('settlement still runs when the provider cannot be asked (the hold stays as projected)', async () => {
+    const { bookingId } = await stuckInProcessing();
+    const spy = vi.spyOn(deps.provider, 'retrievePaymentIntent').mockRejectedValueOnce(new Error('provider timeout'));
+    try {
+      const s = await returnAndSettleWithDamage(bookingId, 30_000);
+      expect(s.status).toBe('COMPLETED');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("the provider's answer wins even in the same second as the stuck status", async () => {
+    const { bookingId, intentId } = await stuckInProcessing();
+    // The card was declined after all: the provider now says requires_payment_method (a lower rank than processing).
+    deps.provider.intents.get(intentId)!.status = 'requires_payment_method';
+    await deps.pool.query(`UPDATE payment_charges SET status_at = $2 WHERE intent_id = $1`, [intentId, deps.clock.seconds()]);
+    const charges = await syncPendingDeposits(deps, bookingId);
+    expect(charges.find((c) => c.intentId === intentId)?.status).toBe('requires_payment_method');
   });
 });
