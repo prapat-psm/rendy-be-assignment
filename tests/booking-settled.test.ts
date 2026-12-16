@@ -95,3 +95,27 @@ describe('payment.booking.settled delivered more than once', () => {
     expect(await completion(bookingId)).toEqual(completed());
   });
 });
+
+describe('a handler that crashes halfway', () => {
+  it('leaves nothing behind, and the redelivery completes the booking', async () => {
+    const bookingId = await settleAndPublish();
+    // The worker dies while writing the booking.settled event, after the booking row and activity were written.
+    await deps.pool.query(`
+      CREATE FUNCTION crash_on_booking_settled() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.topic = 'booking.settled' THEN RAISE EXCEPTION 'worker died'; END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER crash_on_booking_settled BEFORE INSERT ON outbox FOR EACH ROW EXECUTE FUNCTION crash_on_booking_settled();`);
+    try {
+      expect((await deps.bus.deliver(deps)).failed).toBe(1);
+    } finally {
+      await deps.pool.query('DROP TRIGGER crash_on_booking_settled ON outbox; DROP FUNCTION crash_on_booking_settled();');
+    }
+    const half = await completion(bookingId);
+    expect([half.status, half.settleActivities, half.announced]).toEqual(['OPEN', 0, 0]);
+
+    await runWorkers(deps);
+    expect(await completion(bookingId)).toEqual(completed());
+  });
+});
