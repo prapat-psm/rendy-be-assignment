@@ -60,10 +60,12 @@ Worked test-first: each cause below was a failing test committed on its own (`te
   - Crash halfway: a test trigger fails the `booking.settled` outbox insert; the booking is still `OPEN` with no activity and no event, and the redelivery completes it once.
   - Lost message: the booking stays `OPEN` until `runScheduledJobs`, which completes it; running the job again and then a late copy changes nothing (guard).
   - Edge cases: a booking that is only accepted is not settled; an unknown booking and an unreadable payload are ignored without throwing (guards).
+  - From the PR review: `notify` with nothing to send does not mark the message handled; the hourly catch-up skips settlements whose booking is not `returned` (no hourly error log), and takes at most 100 per run, oldest first.
 - **What I would do next:**
   - BE-5 builds on this. `addBillEntry` still checks `settlement_status` outside the booking lock, so an entry can land between payment reading `charges_total` and this handler; that race is BE-5's design.
   - Backfill: the first hourly run will complete every booking settled before this fix and send a late "Your rental is complete". I would run it once by hand with notifications muted (or date-limited) before turning the job on.
-  - A settlement for a booking that is not `returned` is retried and logged every hour; it should raise an alert, not only a log line.
+  - A finished settlement whose booking is not `returned` is now skipped by the catch-up, so nobody hears about it; it should feed an alert or a daily ops report.
+  - `notify` uses one consumer name for every subscription it serves. Fine while each topic has one notify subscription; give each its own name if that changes.
   - Review `payment.release-holds-on-cancel` the same way for duplicate and concurrent delivery.
 
 ## Anything else

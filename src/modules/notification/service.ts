@@ -57,6 +57,8 @@ const CONSUMER = 'notification';
 export async function notify(deps: Deps, message: BusMessage): Promise<void> {
   const bookingId = (message.payload as { bookingId: string }).bookingId;
   const notes = await compose(deps, message);
+  // Nothing to send (for example the booking is not visible yet): leave the message unmarked so a redelivery can try again.
+  if (notes.length === 0) return;
   await withTransaction(deps.pool, async (tx) => {
     const { rowCount } = await tx.query(
       'INSERT INTO processed_messages (consumer, message_id, processed_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
