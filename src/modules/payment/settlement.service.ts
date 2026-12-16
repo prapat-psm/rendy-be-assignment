@@ -104,7 +104,8 @@ export async function settleBooking(deps: Deps, ctx: Ctx, input: { bookingId: st
       await deps.pool.query(`UPDATE settlements SET status = 'FAILED', outcome = $2 WHERE id = $1`, [id, JSON.stringify({ error: String(err) })]);
       throw err;
     }
-    return finish(deps, id, chargesTotal);
+    // The bill may have gone down while the steps ran: close on the bill as it is now.
+    return squareUp(deps, id, booking.id);
   });
   if (!result) return conflict('This booking is being settled right now');
   return result;
@@ -187,19 +188,20 @@ async function squareUp(deps: Deps, settlementId: string, bookingId: string): Pr
 
 /**
  * Money that moved after a settlement closed (a late webhook, a balance paid, a refund from the dashboard), or a bill
- * that went down after it: square the settlement up again. Skipped when another money operation holds the booking;
- * the hourly job picks it up.
+ * that went down after it: square the settlement up again. Returns 'busy' when another money operation holds the
+ * booking; the caller retries, and the hourly job is the backstop.
  */
-export async function reconcileAfterSettlement(deps: Deps, bookingId: string): Promise<Settlement | null> {
+export async function reconcileAfterSettlement(deps: Deps, bookingId: string): Promise<Settlement | null | 'busy'> {
   const settlement = await findSettlement(deps.pool, bookingId);
   if (!settlement || !isFinished(settlement)) return null;
-  return withMoneyLock(deps, bookingId, 'skip', () => squareUp(deps, settlement.id, bookingId));
+  const done = await withMoneyLock(deps, bookingId, 'skip', () => squareUp(deps, settlement.id, bookingId));
+  return done ?? 'busy';
 }
 
 /**
  * Bus consumer for `bill.entry_added`. After a settlement the bill can only go down (the closure refuses the rest), and
  * the renter is refunded the difference at once. Before a settlement there is nothing to do: it prices the bill when
- * it runs.
+ * it runs. When the booking is busy with another money operation the handler throws, so the bus delivers again.
  */
 export async function onBillEntryAdded(deps: Deps, message: BusMessage): Promise<'reconciled' | 'ignored'> {
   const bookingId = (message.payload as { bookingId?: unknown } | null)?.bookingId;
@@ -207,7 +209,9 @@ export async function onBillEntryAdded(deps: Deps, message: BusMessage): Promise
     logger.error('bill.entry_added: unreadable payload', { messageId: message.id });
     return 'ignored';
   }
-  return (await reconcileAfterSettlement(deps, bookingId)) ? 'reconciled' : 'ignored';
+  const result = await reconcileAfterSettlement(deps, bookingId);
+  if (result === 'busy') throw new Error(`booking ${bookingId} is busy with another money operation; deliver again`);
+  return result ? 'reconciled' : 'ignored';
 }
 
 /**
@@ -225,7 +229,7 @@ export async function reconcileSettledBookings(deps: Deps): Promise<{ checked: n
   let errors = 0;
   for (const { booking_id } of rows) {
     try {
-      await reconcileAfterSettlement(deps, booking_id);
+      if ((await reconcileAfterSettlement(deps, booking_id)) === 'busy') throw new Error('busy with another money operation');
     } catch (err) {
       errors += 1;
       logger.error('post-settlement reconcile failed; will retry', { bookingId: booking_id, error: String(err) });
