@@ -1,7 +1,7 @@
 import { claimUnpublished } from '../infra/outbox/outbox';
 import { logger } from '../infra/logger';
 import { catchUpSettlements } from '../modules/booking/settlement-reaction';
-import { reconcileSettledBookings } from '../modules/payment/settlement.service';
+import { legacyBillsToReview, reconcileSettledBookings } from '../modules/payment/settlement.service';
 import type { Deps } from './deps';
 
 /** Publishes every unpublished outbox row to the bus. Returns how many were published. */
@@ -27,10 +27,18 @@ export async function runWorkers(deps: Deps, opts: { maxRounds?: number } = {}):
 }
 
 /** The hourly jobs. */
-export async function runScheduledJobs(deps: Deps): Promise<{ reconciled: number; settlementsCaughtUp: number; errors: number }> {
+export async function runScheduledJobs(deps: Deps): Promise<{
+  reconciled: number;
+  skipped: number;
+  settlementsCaughtUp: number;
+  errors: number;
+  legacyBillsToReview: Awaited<ReturnType<typeof legacyBillsToReview>>;
+}> {
   const result = await reconcileSettledBookings(deps);
   if (result.errors) logger.warn('scheduled reconcile had errors', result);
   const caughtUp = await catchUpSettlements(deps);
   if (caughtUp.errors) logger.warn('settlement catch-up had errors', caughtUp);
-  return { reconciled: result.checked, settlementsCaughtUp: caughtUp.applied, errors: result.errors + caughtUp.errors };
+  const legacy = await legacyBillsToReview(deps.pool);
+  if (legacy.length) logger.warn('settled bookings with bill entries that were never collected; review before charging', { count: legacy.length });
+  return { reconciled: result.checked, skipped: result.skipped, settlementsCaughtUp: caughtUp.applied, errors: result.errors + caughtUp.errors, legacyBillsToReview: legacy };
 }

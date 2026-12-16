@@ -223,25 +223,42 @@ export async function onBillEntryAdded(deps: Deps, message: BusMessage): Promise
 }
 
 /**
- * Hourly backstop: settled bookings with money recorded after their settlement last closed, or whose bill no longer
- * matches what the settlement accounted for (a dropped `bill.entry_added`, or an entry that slipped in before BE-5).
+ * Hourly backstop: settled bookings with money recorded after their settlement last closed, or whose bill went down
+ * after it (a dropped `bill.entry_added`). Only settlements written since BE-5 are compared with the bill: their bill
+ * was closed when they priced it, so the bill can only have gone down and squaring up only refunds. A settlement
+ * written before BE-5 may have a bill above what it priced (an entry that slipped in); charging the renter for it long
+ * after the rental is for people to decide, so those are reported by `legacyBillsToReview` and left alone.
+ * A booking busy with another money operation is skipped, not an error: the next run picks it up.
  */
-export async function reconcileSettledBookings(deps: Deps): Promise<{ checked: number; errors: number }> {
+export async function reconcileSettledBookings(deps: Deps): Promise<{ checked: number; skipped: number; errors: number }> {
   const { rows } = await deps.pool.query<{ booking_id: string }>(
     `SELECT s.booking_id FROM settlements s
       WHERE s.status IN ('COMPLETED', 'COMPLETED_BALANCE_DUE')
         AND (EXISTS (SELECT 1 FROM ledger_entries e WHERE e.booking_id = s.booking_id AND e.id > coalesce((s.outcome->>'checkpoint')::bigint, 0))
           OR EXISTS (SELECT 1 FROM bill_summary b WHERE b.booking_id = s.booking_id
-                      AND b.charges_total <> coalesce((s.outcome->>'chargesTotal')::bigint, (s.plan->>'chargesTotal')::bigint)))`,
+                      AND s.outcome ? 'chargesTotal' AND b.charges_total <> (s.outcome->>'chargesTotal')::bigint))`,
   );
+  let skipped = 0;
   let errors = 0;
   for (const { booking_id } of rows) {
     try {
-      if ((await reconcileAfterSettlement(deps, booking_id)) === 'busy') throw new Error('busy with another money operation');
+      if ((await reconcileAfterSettlement(deps, booking_id)) === 'busy') skipped += 1;
     } catch (err) {
       errors += 1;
       logger.error('post-settlement reconcile failed; will retry', { bookingId: booking_id, error: String(err) });
     }
   }
-  return { checked: rows.length, errors };
+  return { checked: rows.length, skipped, errors };
+}
+
+/** Settlements written before BE-5 whose bill is now above what they priced: entries that were never collected. */
+export async function legacyBillsToReview(db: Deps['pool']): Promise<{ bookingId: string; pricedTotal: Satang; chargesTotal: Satang }[]> {
+  const { rows } = await db.query<{ booking_id: string; priced: number; charges_total: number }>(
+    `SELECT s.booking_id, (s.plan->>'chargesTotal')::bigint AS priced, b.charges_total
+       FROM settlements s JOIN bill_summary b ON b.booking_id = s.booking_id
+      WHERE s.status IN ('COMPLETED', 'COMPLETED_BALANCE_DUE') AND NOT (s.outcome ? 'chargesTotal')
+        AND b.charges_total > (s.plan->>'chargesTotal')::bigint
+      ORDER BY s.booking_id`,
+  );
+  return rows.map((r) => ({ bookingId: r.booking_id, pricedTotal: Number(r.priced), chargesTotal: Number(r.charges_total) }));
 }
