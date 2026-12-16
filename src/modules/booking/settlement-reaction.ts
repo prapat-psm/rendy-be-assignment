@@ -5,6 +5,7 @@ import type { BusMessage } from '../../infra/outbox/bus';
 import { enqueue } from '../../infra/outbox/outbox';
 import { Topic, type PaymentBookingSettledPayload } from '../../shared/events';
 import type { Satang } from '../../shared/money';
+import { bookingPhase } from './lifecycle';
 import * as repo from './repository';
 
 function parse(payload: unknown): PaymentBookingSettledPayload | null {
@@ -39,10 +40,16 @@ export async function applySettlement(
   }
 
   const at = deps.clock.now();
-  const applied = await withTransaction(deps.pool, async (tx) => {
+  return withTransaction(deps.pool, async (tx) => {
     // Copies of this message can arrive at the same moment: decide under the booking row lock, not before it.
     const { rows } = await tx.query<{ settlement_status: string }>('SELECT settlement_status FROM bookings WHERE id = $1 FOR UPDATE', [booking.id]);
-    if (rows[0]?.settlement_status === 'SETTLED') return false;
+    if (rows[0]?.settlement_status === 'SETTLED') return 'duplicate';
+    const phase = bookingPhase((await repo.listActivities(tx, booking.id)).map((a) => a.type));
+    if (phase !== 'returned') {
+      // Payment only settles returned bookings, so this is a bug elsewhere: leave the booking alone and say so.
+      logger.error('payment.booking.settled: booking is not returned', { bookingId: booking.id, phase });
+      return 'ignored';
+    }
     await repo.markSettled(tx, booking.id, event.settlementId, at);
     await repo.insertActivity(tx, { bookingId: booking.id, type: 'settle', actorId: 'payment', actorRole: 'SYSTEM', note: `settlement ${event.settlementId}`, at });
     // In the same transaction: the event exists exactly when the settlement does, even if the worker dies here.
@@ -52,9 +59,8 @@ export async function applySettlement(
       payload: { bookingId: booking.id, settlementId: event.settlementId, balanceDue: event.balanceDue, occurredAt: at.toISOString() },
       at,
     });
-    return true;
+    return 'applied';
   });
-  return applied ? 'applied' : 'duplicate';
 }
 
 /**
