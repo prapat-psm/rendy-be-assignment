@@ -3,7 +3,8 @@ import { addBillEntry } from '../src/api/bill';
 import { getBooking } from '../src/api/bookings';
 import { settleBooking } from '../src/api/payments';
 import { drainOutbox } from '../src/app/workers';
-import { createTestEnv, lender, returnedBooking, runScheduledJobs, runWorkers, type TestDeps } from '../src/dev/scenario';
+import { onPaymentSettled } from '../src/modules/booking/settlement-reaction';
+import { acceptedBooking, createTestEnv, lender, returnedBooking, runScheduledJobs, runWorkers, type TestDeps } from '../src/dev/scenario';
 import { isAppError } from '../src/shared/errors';
 
 let deps: TestDeps;
@@ -153,5 +154,26 @@ describe('payment.booking.settled lost on the bus', () => {
     deps.bus.redeliver(isPaymentSettled(bookingId));
     await runWorkers(deps);
     expect(await completion(bookingId)).toEqual(completed());
+  });
+});
+
+describe('payment.booking.settled that does not fit the booking', () => {
+  const message = (payload: unknown) => ({ id: `m_${Math.random()}`, topic: 'payment.booking.settled', key: 'k', payload, publishedAt: new Date() });
+
+  it('does not settle a booking that is not returned', async () => {
+    const { bookingId } = await acceptedBooking(deps, { pricePerDay: 20_000 });
+    const result = await onPaymentSettled(deps, message({ bookingId, settlementId: 'stl_x', owed: 0, balanceDue: 0, occurredAt: new Date().toISOString() }));
+    expect(result).toBe('ignored');
+    const after = await completion(bookingId);
+    expect([after.phase, after.status, after.settleActivities, after.announced]).toEqual(['accepted', 'OPEN', 0, 0]);
+  });
+
+  it('ignores an unknown booking without throwing', async () => {
+    const result = await onPaymentSettled(deps, message({ bookingId: 'bk_missing', settlementId: 'stl_x', owed: 0, balanceDue: 0, occurredAt: new Date().toISOString() }));
+    expect(result).toBe('ignored');
+  });
+
+  it('ignores an unreadable payload without throwing', async () => {
+    expect(await onPaymentSettled(deps, message({ bookingId: 'bk_x' }))).toBe('ignored');
   });
 });
