@@ -80,8 +80,15 @@ export function feeReturnedByRefund(charge: RefundCharge, amount: Satang): Satan
   return proportionalFee(charge.fee, charge.captured, amount);
 }
 
-/** Facts proven by a Refund, given the charge it is on. */
-export function factsFromRefund(refund: RefundSnapshot, charge: RefundCharge, opts: { refundKnown: boolean }): LedgerFact[] {
+/**
+ * Facts proven by a Refund, given the charge it is on. A reversal takes back exactly the fee the refund returned
+ * (`returnedFee`, from its REFUND entry): that is what the provider takes back when a refund fails.
+ */
+export function factsFromRefund(
+  refund: RefundSnapshot,
+  charge: RefundCharge,
+  opts: { refundKnown: boolean; returnedFee?: Satang },
+): LedgerFact[] {
   const base = { objectId: refund.id, intentId: refund.paymentIntentId };
   const feeBack = feeReturnedByRefund(charge, refund.amount);
   if (refund.status === 'succeeded' || refund.status === 'pending') {
@@ -89,7 +96,7 @@ export function factsFromRefund(refund: RefundSnapshot, charge: RefundCharge, op
     return refund.amount > 0 ? [{ ...base, kind: 'REFUND', amount: refund.amount, platformFee: feeBack }] : [];
   }
   if ((refund.status === 'failed' || refund.status === 'canceled') && opts.refundKnown) {
-    return [{ ...base, kind: 'REFUND_REVERSED', amount: refund.amount, platformFee: feeBack }];
+    return [{ ...base, kind: 'REFUND_REVERSED', amount: refund.amount, platformFee: opts.returnedFee ?? feeBack }];
   }
   return [];
 }
