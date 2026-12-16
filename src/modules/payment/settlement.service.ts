@@ -199,6 +199,8 @@ async function squareUp(deps: Deps, settlementId: string, bookingId: string): Pr
  */
 export async function reconcileAfterSettlement(deps: Deps, bookingId: string): Promise<Settlement | null | 'busy'> {
   const settlement = await findSettlement(deps.pool, bookingId);
+  // A settlement still running will close on the bill as it reads it; a change it may have missed is retried.
+  if (settlement?.status === 'EXECUTING') return 'busy';
   if (!settlement || !isFinished(settlement)) return null;
   const done = await withMoneyLock(deps, bookingId, 'skip', () => squareUp(deps, settlement.id, bookingId));
   return done ?? 'busy';
