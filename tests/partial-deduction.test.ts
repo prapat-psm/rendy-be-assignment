@@ -3,6 +3,7 @@ import { getPaymentSummary, settleBooking } from '../src/api/payments';
 import { handleProviderWebhook } from '../src/api/webhooks';
 import { chargeDamage, createTestEnv, deliverWebhooks, lender, renter, returnedBooking, runScheduledJobs, runWorkers, type TestDeps } from '../src/dev/scenario';
 import { ledgerOf } from '../src/modules/payment/ledger.repository';
+import { syncRefundsBeforeRefund } from '../src/modules/payment/refund-guard';
 
 // BE-3: after a partial capture the provider (with our account configuration) sends its own Refund object for the
 // uncaptured part of the hold, 71 s later and without our metadata. It must not count as money refunded.
@@ -61,6 +62,16 @@ describe('the ticket: ฿300 deducted from a ฿1,000 deposit', () => {
 });
 
 describe('other refunds on a partly captured deposit', () => {
+  it('the check before a refund of ours does not take the remainder for a refund the ledger is missing', async () => {
+    const { bookingId, deposit } = await deductedBooking();
+    deps.provider.takeEvents(); // the remainder's webhook has not arrived yet
+    const money = await syncRefundsBeforeRefund(deps, { bookingId, intentId: deposit!.intentId });
+    expect(money.charges.find((c) => c.intentId === deposit!.intentId)).toMatchObject({ captured: 30_000, refunded: 0, refundable: 30_000 });
+    expect(await outsideRefunds(bookingId)).toEqual([]);
+    await deliverWebhooks(deps); // the webhook arriving afterwards changes nothing
+    await expectDeducted(bookingId);
+  });
+
   it('a dashboard refund on the captured part is still an outside refund', async () => {
     const { bookingId, deposit } = await deductedBooking();
     await deliverWebhooks(deps);
