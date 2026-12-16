@@ -40,6 +40,21 @@ describe('factsFromRefund', () => {
   });
 });
 
+describe('factsFromRefund: the fee the provider returns (BE-4)', () => {
+  const refundOf = (id: string, amount: number) => ({ id, paymentIntentId: 'pi_1', status: 'succeeded', amount });
+  const charge = { captured: 10_001, fee: 1_000 };
+
+  it('a partial refund returns its proportional share, rounded down', () => {
+    const [fact] = factsFromRefund(refundOf('re_1', 3_333), charge, { refundKnown: false });
+    expect(fact?.platformFee).toBe(333);
+  });
+
+  it('the refund that fully refunds the charge returns whatever fee remains', () => {
+    const [fact] = factsFromRefund(refundOf('re_3', 3_335), { ...charge, refundedSoFar: 6_666, feeReturnedSoFar: 666 }, { refundKnown: false });
+    expect(fact?.platformFee).toBe(334);
+  });
+});
+
 describe('bookingMoney', () => {
   it('nets payments, captures and refunds', () => {
     const facts: LedgerFact[] = [
