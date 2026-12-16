@@ -3,7 +3,7 @@ import { addBillEntry } from '../src/api/bill';
 import { getBooking } from '../src/api/bookings';
 import { settleBooking } from '../src/api/payments';
 import { drainOutbox } from '../src/app/workers';
-import { createTestEnv, lender, returnedBooking, runWorkers, type TestDeps } from '../src/dev/scenario';
+import { createTestEnv, lender, returnedBooking, runScheduledJobs, runWorkers, type TestDeps } from '../src/dev/scenario';
 import { isAppError } from '../src/shared/errors';
 
 let deps: TestDeps;
@@ -127,6 +127,31 @@ describe('booking.settled delivered more than once', () => {
     await drainOutbox(deps);
     deps.bus.redeliver((m) => m.topic === 'booking.settled' && m.key === bookingId);
     await deps.bus.deliver(deps, { concurrency: 8 });
+    expect(await completion(bookingId)).toEqual(completed());
+  });
+});
+
+describe('payment.booking.settled lost on the bus', () => {
+  it('the hourly jobs complete the booking', async () => {
+    const bookingId = await settleAndPublish();
+    expect(deps.bus.dropPending(isPaymentSettled(bookingId))).toBe(1);
+    await runWorkers(deps);
+    expect((await completion(bookingId)).status).toBe('OPEN');
+
+    await runScheduledJobs(deps);
+    await runWorkers(deps);
+    expect(await completion(bookingId)).toEqual(completed());
+  });
+
+  it('running the hourly jobs again, or a late copy of the message, changes nothing', async () => {
+    const bookingId = await settleAndPublish();
+    deps.bus.dropPending(isPaymentSettled(bookingId));
+    await runScheduledJobs(deps);
+    await runWorkers(deps);
+
+    await runScheduledJobs(deps);
+    deps.bus.redeliver(isPaymentSettled(bookingId));
+    await runWorkers(deps);
     expect(await completion(bookingId)).toEqual(completed());
   });
 });
