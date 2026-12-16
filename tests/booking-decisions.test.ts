@@ -14,6 +14,17 @@ afterAll(() => close());
 const outcome = (p: Promise<unknown>) => p.then(() => 'ok', (e) => (isAppError(e) ? e.code : String(e)));
 const failure = (p: Promise<unknown>) => p.then(() => null, (e: Error) => e);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Waits until some Postgres session is blocked on a lock held by `pid`. */
+async function waitUntilBlockedBy(pid: number, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const { rowCount } = await deps.pool.query('SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))', [pid]);
+    if (rowCount) return;
+    await sleep(10);
+  }
+  throw new Error(`nothing got blocked by backend ${pid} within ${timeoutMs} ms`);
+}
 const history = async (bookingId: string) => (await getBooking(deps, lender, { bookingId })).activities.map((a) => a.type);
 
 describe('BE-2: a booking gets one decision', () => {
@@ -71,8 +82,12 @@ describe('BE-2: a booking gets one decision', () => {
     try {
       await payment.query('BEGIN');
       await applyPaymentIntent(payment, pi, pi.created);
-      const cancel = outcome(logActivity(deps, renter, { bookingId, type: 'cancel' }));
-      await sleep(150);
+      const paymentPid = (await payment.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+      let cancelSettled = false;
+      const cancel = outcome(logActivity(deps, renter, { bookingId, type: 'cancel' })).finally(() => (cancelSettled = true));
+      // Commit only once the cancel is really waiting on the payment's lock (no timing guess), so the test fails without it.
+      await waitUntilBlockedBy(paymentPid);
+      expect(cancelSettled).toBe(false);
       await payment.query('COMMIT');
       expect(await cancel).toBe('FORBIDDEN');
     } finally {

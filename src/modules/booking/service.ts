@@ -85,7 +85,7 @@ export async function logActivity(deps: Deps, ctx: Ctx, input: { bookingId: stri
     const phase = bookingPhase((await repo.listActivities(tx, booking.id)).map((a) => a.type));
     if (!fitsPhase(rule, phase)) {
       if (ENDED_PHASES.includes(phase)) conflict(`This booking has already ended (${phase})`);
-      conflict(`This booking is ${phase.replace('_', ' ')} now; you cannot ${type.replace('_', ' ')} it`);
+      conflict(`This booking is ${phase.replaceAll('_', ' ')} now; you cannot ${type.replaceAll('_', ' ')} it`);
     }
     if (type === 'cancel' && role === 'RENTER') {
       // Once the rent is paid only the lender may cancel (they refund the renter). Read under the lock: payment records
