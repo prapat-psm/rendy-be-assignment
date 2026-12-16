@@ -4,10 +4,17 @@ Fill in one section per ticket. Short is fine; specific is better. Point at file
 
 ## BE-1: Deposit stuck on "Payment processing"
 
-- **Cause:**
+- **Cause:** `shouldApplyStatus` (`src/modules/payment/status.ts`) only refused events that were *strictly* older than the status already applied. The provider sends `created`, `processing` and `requires_capture` of one checkout in the same whole second, so when they arrive newest first every one of them "wins" in turn and the projection ends on whichever came last (`processing` in the ticket's log). Settlement and release-on-cancel only act on deposits whose projected status is `requires_capture`, so the hold was skipped: no capture, the damage became a balance due, and the ฿1,000 stayed authorised until it expired. The ledger was fine (`HOLD_PLACED` is recorded from the snapshot regardless), which is why only the status and the settlement went wrong.
 - **Fix:**
-- **Tests added:**
+  - Same-second tie-break: when the incoming event has the same `created` second as the applied one, it is applied only if its status ranks higher (further along). Strictly newer events still win as before, and terminal statuses are still never left. `src/modules/payment/status.ts`.
+  - Repair path for holds already stuck (and a guard if webhooks go missing): `syncPendingDeposits` (`src/modules/payment/deposit-sync.ts`) asks the provider for any deposit that is neither terminal nor `requires_capture` and applies the snapshot. Settlement calls it under the money lock before pricing, and release-on-cancel calls it before deciding which holds to release. It costs one provider call per such deposit, and normally there are none.
+- **Tests added:** written first (TDD): each test was committed and seen failing on the unfixed code before the fix that makes it pass (see the `(red)` commits).
+  - `tests/status.unit.test.ts`: same-second events never move the status back; a later second still can.
+  - `tests/deposit-webhook-order.test.ts`: the ticket's order (newest first) shows "Deposit held" and settlement captures ฿300 from the hold with nothing due; all 6 delivery orders end in "Deposit held"; a redelivered `processing` does not undo a hold; a deposit already stuck in `processing` (state set the way the old code left it) is captured at settlement and released on cancel.
 - **What I would do next:**
+  - The rank tie-break can't see a real backwards move within one second (for example `processing` then a decline back to `requires_payment_method`). That would now stay "Payment processing" until a later-second event arrives. Applying the payload of a same-second tie only after `retrievePaymentIntent` (the provider's current state) would remove that guess, at the cost of a network call before the webhook transaction.
+  - Affected bookings in production: run a one-off job that calls `syncPendingDeposits` for every booking with a non-terminal, non-`requires_capture` deposit so the booking page is right before settlement. For bookings already settled with a balance due while the hold was still authorised, list them for support (capture from the hold if it has not expired, and cancel the balance), since this cannot be fixed automatically after the renter may have paid.
+  - An hourly job that refreshes charges stuck in a non-terminal status for more than a few minutes, so a dropped webhook can't strand a hold either.
 
 ## BE-2: A lender approved a booking the renter had already cancelled
 
