@@ -88,8 +88,10 @@ export async function logActivity(deps: Deps, ctx: Ctx, input: { bookingId: stri
       conflict(`This booking is ${phase.replace('_', ' ')} now; you cannot ${type.replace('_', ' ')} it`);
     }
     if (type === 'cancel' && role === 'RENTER') {
-      // Once the rent is paid only the lender may cancel (they refund the renter).
-      if ((await repo.paidAmount(deps.pool, booking.id)) > 0) forbidden('This booking is paid; ask the lender to cancel it');
+      // Once the rent is paid only the lender may cancel (they refund the renter). Read under the lock: payment records
+      // money holding the booking FOR SHARE, so a payment landing right now is either committed and seen here, or
+      // waits until this cancel is committed.
+      if ((await repo.paidAmount(tx, booking.id)) > 0) forbidden('This booking is paid; ask the lender to cancel it');
     }
 
     const at = deps.clock.now();
