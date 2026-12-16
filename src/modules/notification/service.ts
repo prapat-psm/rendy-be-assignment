@@ -1,4 +1,5 @@
 import type { Deps } from '../../app/deps';
+import { withTransaction } from '../../infra/db/pool';
 import type { BusMessage } from '../../infra/outbox/bus';
 import { Topic, type BillEntryAddedPayload, type BookingEventPayload, type BookingSettledPayload } from '../../shared/events';
 import { formatTHB } from '../../shared/money';
@@ -46,16 +47,30 @@ async function compose(deps: Deps, message: BusMessage): Promise<Note[]> {
   }
 }
 
-/** Sends (stores) the notification a bus message calls for. A repeated message would notify twice; tolerated for now. */
+const CONSUMER = 'notification';
+
+/**
+ * Sends (stores) the notification a bus message calls for, once per message. The message id goes into
+ * `processed_messages` in the same transaction as the notifications: a redelivered copy finds it there (a concurrent
+ * one waits on the primary key until the first commits) and stores nothing.
+ */
 export async function notify(deps: Deps, message: BusMessage): Promise<void> {
   const bookingId = (message.payload as { bookingId: string }).bookingId;
-  for (const note of await compose(deps, message)) {
-    await deps.pool.query('INSERT INTO notifications (user_id, booking_id, kind, body, created_at) VALUES ($1, $2, $3, $4, $5)', [
-      note.userId,
-      bookingId,
-      note.kind,
-      note.body,
-      deps.clock.now(),
-    ]);
-  }
+  const notes = await compose(deps, message);
+  await withTransaction(deps.pool, async (tx) => {
+    const { rowCount } = await tx.query(
+      'INSERT INTO processed_messages (consumer, message_id, processed_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+      [CONSUMER, message.id, deps.clock.now()],
+    );
+    if (rowCount === 0) return;
+    for (const note of notes) {
+      await tx.query('INSERT INTO notifications (user_id, booking_id, kind, body, created_at) VALUES ($1, $2, $3, $4, $5)', [
+        note.userId,
+        bookingId,
+        note.kind,
+        note.body,
+        deps.clock.now(),
+      ]);
+    }
+  });
 }
