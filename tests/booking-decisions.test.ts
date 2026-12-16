@@ -80,4 +80,46 @@ describe('BE-2: a booking gets one decision', () => {
     }
     expect(await history(bookingId)).toEqual(['request', 'accept']);
   });
+
+  describe('edge cases', () => {
+    it('never records an approve after a cancel when the two race', async () => {
+      for (let round = 0; round < 5; round++) {
+        const { bookingId } = await requestedBooking(deps, { pricePerDay: 20_000 });
+        const [accept, cancel] = await Promise.all([
+          outcome(logActivity(deps, lender, { bookingId, type: 'accept' })),
+          outcome(logActivity(deps, renter, { bookingId, type: 'cancel' })),
+        ]);
+        // Accept then cancel is valid (the renter may cancel an accepted, unpaid booking); cancel then accept is not.
+        const types = await history(bookingId);
+        if (accept === 'ok') expect([cancel, types]).toEqual(['ok', ['request', 'accept', 'cancel']]);
+        else expect([accept, cancel, types]).toEqual(['CONFLICT', 'ok', ['request', 'cancel']]);
+      }
+    });
+
+    it('answers a double-tapped decline once and refuses an approve after it as ended', async () => {
+      const { bookingId } = await requestedBooking(deps, { pricePerDay: 20_000 });
+      const taps = await Promise.all([
+        outcome(logActivity(deps, lender, { bookingId, type: 'decline' })),
+        outcome(logActivity(deps, lender, { bookingId, type: 'decline' })),
+      ]);
+      expect(taps.sort()).toEqual(['CONFLICT', 'ok']);
+      const err = await failure(logActivity(deps, lender, { bookingId, type: 'accept' }));
+      expect(isAppError(err, 'CONFLICT')).toBe(true);
+      expect(err?.message).toMatch(/already ended \(declined\)/);
+      expect(await history(bookingId)).toEqual(['request', 'decline']);
+    });
+
+    it('still lets either side add a note to an ended booking', async () => {
+      const { bookingId } = await requestedBooking(deps, { pricePerDay: 20_000 });
+      await logActivity(deps, lender, { bookingId, type: 'decline' });
+      expect(await outcome(logActivity(deps, renter, { bookingId, type: 'note', note: 'ok, thanks' }))).toBe('ok');
+      expect(await outcome(logActivity(deps, lender, { bookingId, type: 'note', note: 'sorry' }))).toBe('ok');
+    });
+
+    it('keeps FORBIDDEN ahead of CONFLICT: a renter cannot accept, even a cancelled booking', async () => {
+      const { bookingId } = await requestedBooking(deps, { pricePerDay: 20_000 });
+      await logActivity(deps, renter, { bookingId, type: 'cancel' });
+      expect(await outcome(logActivity(deps, renter, { bookingId, type: 'accept' }))).toBe('FORBIDDEN');
+    });
+  });
 });
