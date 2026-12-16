@@ -20,6 +20,8 @@ export const SETTLEMENT_FINISHED: readonly SettlementStatus[] = ['COMPLETED', 'C
 
 export type SettlementOutcome = {
   balanceDue: Satang;
+  /** The bill's charges_total this outcome accounts for. Missing on outcomes written before BE-5 (plan.chargesTotal then). */
+  chargesTotal?: Satang;
   /** Paid beyond the bill that could not be refunded. */
   overpaid: Satang;
   /** The newest ledger entry the outcome accounts for. */
@@ -144,6 +146,7 @@ async function finish(deps: Deps, settlementId: string, chargesTotal: Satang): P
   const balanceDue = Math.max(0, chargesTotal - money.netPaid);
   const outcome: SettlementOutcome = {
     balanceDue,
+    chargesTotal,
     overpaid: Math.max(0, money.netPaid - chargesTotal),
     checkpoint: await lastLedgerId(deps.pool, settlement.bookingId),
     closedAt: deps.clock.now().toISOString(),
@@ -207,12 +210,17 @@ export async function onBillEntryAdded(deps: Deps, message: BusMessage): Promise
   return (await reconcileAfterSettlement(deps, bookingId)) ? 'reconciled' : 'ignored';
 }
 
-/** Hourly backstop: settled bookings with money recorded after their settlement last closed. */
+/**
+ * Hourly backstop: settled bookings with money recorded after their settlement last closed, or whose bill no longer
+ * matches what the settlement accounted for (a dropped `bill.entry_added`, or an entry that slipped in before BE-5).
+ */
 export async function reconcileSettledBookings(deps: Deps): Promise<{ checked: number; errors: number }> {
   const { rows } = await deps.pool.query<{ booking_id: string }>(
     `SELECT s.booking_id FROM settlements s
       WHERE s.status IN ('COMPLETED', 'COMPLETED_BALANCE_DUE')
-        AND EXISTS (SELECT 1 FROM ledger_entries e WHERE e.booking_id = s.booking_id AND e.id > coalesce((s.outcome->>'checkpoint')::bigint, 0))`,
+        AND (EXISTS (SELECT 1 FROM ledger_entries e WHERE e.booking_id = s.booking_id AND e.id > coalesce((s.outcome->>'checkpoint')::bigint, 0))
+          OR EXISTS (SELECT 1 FROM bill_summary b WHERE b.booking_id = s.booking_id
+                      AND b.charges_total <> coalesce((s.outcome->>'chargesTotal')::bigint, (s.plan->>'chargesTotal')::bigint)))`,
   );
   let errors = 0;
   for (const { booking_id } of rows) {
