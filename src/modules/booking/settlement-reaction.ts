@@ -36,14 +36,14 @@ export async function onPaymentSettled(deps: Deps, message: BusMessage): Promise
     if (rows[0]?.settlement_status === 'SETTLED') return false;
     await repo.markSettled(tx, booking.id, event.settlementId, at);
     await repo.insertActivity(tx, { bookingId: booking.id, type: 'settle', actorId: 'payment', actorRole: 'SYSTEM', note: `settlement ${event.settlementId}`, at });
+    // In the same transaction: the event exists exactly when the settlement does, even if the worker dies here.
+    await enqueue(tx, {
+      topic: Topic.BookingSettled,
+      key: booking.id,
+      payload: { bookingId: booking.id, settlementId: event.settlementId, balanceDue: event.balanceDue, occurredAt: at.toISOString() },
+      at,
+    });
     return true;
   });
-  if (!applied) return 'duplicate';
-  await enqueue(deps.pool, {
-    topic: Topic.BookingSettled,
-    key: booking.id,
-    payload: { bookingId: booking.id, settlementId: event.settlementId, balanceDue: event.balanceDue, occurredAt: at.toISOString() },
-    at,
-  });
-  return 'applied';
+  return applied ? 'applied' : 'duplicate';
 }
