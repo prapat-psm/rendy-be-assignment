@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { getBill } from '../src/api/bill';
+import { addBillEntry, getBill } from '../src/api/bill';
 import { getBooking } from '../src/api/bookings';
 import { getPaymentSummary, settleBooking } from '../src/api/payments';
 import { chargeDamage, createTestEnv, deliverWebhooks, lender, renter, returnedBooking, runScheduledJobs, runWorkers, type TestDeps } from '../src/dev/scenario';
@@ -11,6 +11,7 @@ beforeAll(async () => ({ deps, close } = await createTestEnv()));
 afterAll(() => close());
 
 const code = (p: Promise<unknown>) => p.then(() => 'ok', (e) => (isAppError(e) ? e.code : String(e)));
+const lower = (bookingId: string, amount: number) => addBillEntry(deps, lender, { bookingId, kind: 'ADJUSTMENT', amount: -amount, note: 'lowered after a second look' });
 const terms = { pricePerDay: 20_000, shippingFee: 5_000, deposit: 100_000 };
 
 /** Everything the deployed app does on its own: webhooks, the bus, and the hourly jobs. */
@@ -94,5 +95,50 @@ describe('a bill entry added while the booking is being settled', () => {
       await settleDown();
       await expectBillCollected(bookingId);
     }
+  });
+});
+
+// The damage takes the whole deposit: a partial capture would also exercise BE-3 (the provider's refund object for the
+// released part of a capture), which is not what these tests are about.
+async function settledWithDamage(): Promise<string> {
+  const { bookingId } = await returnedBooking(deps, { ...terms, deposit: 30_000 });
+  await chargeDamage(deps, bookingId, 30_000);
+  await settleBooking(deps, lender, { bookingId });
+  await settleDown();
+  expect((await getBooking(deps, lender, { bookingId })).phase).toBe('settled');
+  return bookingId;
+}
+
+describe('after the settlement the bill can go down, not up', () => {
+  it('refuses a new charge with CONFLICT and leaves the bill alone', async () => {
+    const bookingId = await settledWithDamage();
+    expect(await code(chargeDamage(deps, bookingId, 5_000))).toBe('CONFLICT');
+    expect(await code(addBillEntry(deps, lender, { bookingId, kind: 'ADJUSTMENT', amount: 5_000 }))).toBe('CONFLICT');
+    expect((await getBill(deps, lender, { bookingId })).chargesTotal).toBe(55_000);
+  });
+
+  it('refunds the renter the difference when the lender lowers a damage charge', async () => {
+    const bookingId = await settledWithDamage();
+    await lower(bookingId, 10_000);
+    await runWorkers(deps);
+    await deliverWebhooks(deps);
+
+    const summary = await getPaymentSummary(deps, renter, { bookingId });
+    expect([summary.chargesTotal, summary.refunded, summary.netPaid, summary.balanceDue]).toEqual([45_000, 10_000, 45_000, 0]);
+    await expectBillCollected(bookingId);
+  });
+
+  it('shrinks a balance due instead of refunding when the deposit did not cover the bill', async () => {
+    const { bookingId } = await returnedBooking(deps, { pricePerDay: 20_000, deposit: 50_000 });
+    await chargeDamage(deps, bookingId, 80_000);
+    await settleBooking(deps, lender, { bookingId });
+    await settleDown();
+    expect((await getPaymentSummary(deps, renter, { bookingId })).balanceDue).toBe(30_000);
+
+    await lower(bookingId, 10_000);
+    await runWorkers(deps);
+    const summary = await getPaymentSummary(deps, renter, { bookingId });
+    expect([summary.refunded, summary.balanceDue]).toEqual([0, 20_000]);
+    await expectBillCollected(bookingId);
   });
 });
