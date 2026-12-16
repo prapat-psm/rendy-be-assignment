@@ -8,6 +8,8 @@ import { Topic } from '../../shared/events';
 import { newId } from '../../shared/ids';
 import type { Satang } from '../../shared/money';
 import { chargesTotalOf, closeBill } from '../bill/repository';
+import { bookingPhase } from '../booking/lifecycle';
+import { listActivities } from '../booking/repository';
 import { bookingWithPhase, type Ctx } from '../booking/service';
 import { platformFee } from './fees';
 import { applyPaymentIntent, applyRefund, chargesOf, lastLedgerId, loadBookingMoney } from './ledger.repository';
@@ -76,27 +78,31 @@ export async function settleBooking(deps: Deps, ctx: Ctx, input: { bookingId: st
     const existing = await findSettlement(deps.pool, booking.id);
     if (existing && isFinished(existing)) return existing;
 
-    // Close the bill and read it in one transaction under the booking row lock: no entry can be added after this
-    // read, and every entry committed before it is in chargesTotal.
+    // Close the bill, read it, plan and record the settlement in one transaction under the booking row lock: no entry
+    // can be added after the read, every entry committed before it is priced, and the bill is never closed without
+    // the settlement that closed it. The provider is called only after this commits.
     const id = existing?.id ?? newId('stl');
-    const { chargesTotal } = await withTransaction(deps.pool, (tx) => closeBill(tx, { bookingId: booking.id, settlementId: id, at: deps.clock.now() }));
-    const money = await loadBookingMoney(deps.pool, booking.id);
-    const charges = await chargesOf(deps.pool, booking.id);
-    const holds = charges
-      .filter((c) => c.purpose === 'DEPOSIT' && c.status === 'requires_capture')
-      .map((c) => ({ intentId: c.intentId, amount: c.amount }));
-    const plan = planSettlement({
-      chargesTotal,
-      netPaid: money.netPaid,
-      holds,
-      refundable: money.charges.map((c) => ({ intentId: c.intentId, refundable: c.refundable })),
+    const plan = await withTransaction(deps.pool, async (tx) => {
+      const { chargesTotal } = await closeBill(tx, { bookingId: booking.id, settlementId: id, at: deps.clock.now() });
+      // Checked again under the lock: the phase read above may be stale.
+      if (bookingPhase((await listActivities(tx, booking.id)).map((a) => a.type)) !== 'returned') conflict('Only a returned booking can be settled');
+      const money = await loadBookingMoney(tx, booking.id);
+      const holds = (await chargesOf(tx, booking.id))
+        .filter((c) => c.purpose === 'DEPOSIT' && c.status === 'requires_capture')
+        .map((c) => ({ intentId: c.intentId, amount: c.amount }));
+      const planned = planSettlement({
+        chargesTotal,
+        netPaid: money.netPaid,
+        holds,
+        refundable: money.charges.map((c) => ({ intentId: c.intentId, refundable: c.refundable })),
+      });
+      await tx.query(
+        `INSERT INTO settlements (id, booking_id, status, plan, created_by, created_at) VALUES ($1, $2, 'EXECUTING', $3, $4, $5)
+         ON CONFLICT (booking_id) DO UPDATE SET status = 'EXECUTING', plan = EXCLUDED.plan, outcome = NULL`,
+        [id, booking.id, JSON.stringify(planned), ctx.userId, deps.clock.now()],
+      );
+      return planned;
     });
-
-    await deps.pool.query(
-      `INSERT INTO settlements (id, booking_id, status, plan, created_by, created_at) VALUES ($1, $2, 'EXECUTING', $3, $4, $5)
-       ON CONFLICT (booking_id) DO UPDATE SET status = 'EXECUTING', plan = EXCLUDED.plan, outcome = NULL`,
-      [id, booking.id, JSON.stringify(plan), ctx.userId, deps.clock.now()],
-    );
     try {
       for (const step of plan.steps) await executeStep(deps, id, booking.id, step);
     } catch (err) {
