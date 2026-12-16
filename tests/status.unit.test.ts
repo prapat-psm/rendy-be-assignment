@@ -18,6 +18,18 @@ describe('shouldApplyStatus', () => {
     expect(shouldApplyStatus({ currentStatus: 'canceled', currentAt: 100, incomingStatus: 'requires_capture', incomingAt: 200 })).toBe(false);
   });
 
+  it('within the same second, keeps the status that is further along', () => {
+    // BE-1: created, processing and requires_capture of one checkout share a whole-second `created`.
+    expect(shouldApplyStatus({ currentStatus: 'requires_capture', currentAt: 100, incomingStatus: 'processing', incomingAt: 100 })).toBe(false);
+    expect(shouldApplyStatus({ currentStatus: 'requires_capture', currentAt: 100, incomingStatus: 'requires_payment_method', incomingAt: 100 })).toBe(false);
+    expect(shouldApplyStatus({ currentStatus: 'processing', currentAt: 100, incomingStatus: 'requires_capture', incomingAt: 100 })).toBe(true);
+    expect(shouldApplyStatus({ currentStatus: 'processing', currentAt: 100, incomingStatus: 'succeeded', incomingAt: 100 })).toBe(true);
+  });
+
+  it('a later second still wins, even if it moves the status back', () => {
+    expect(shouldApplyStatus({ currentStatus: 'processing', currentAt: 100, incomingStatus: 'requires_payment_method', incomingAt: 101 })).toBe(true);
+  });
+
   it('ignores the same status again', () => {
     expect(shouldApplyStatus({ currentStatus: 'succeeded', currentAt: 100, incomingStatus: 'succeeded', incomingAt: 100 })).toBe(false);
   });
