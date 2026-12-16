@@ -1,9 +1,11 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { addBillEntry } from '../src/api/bill';
 import { getBooking } from '../src/api/bookings';
 import { settleBooking } from '../src/api/payments';
 import { drainOutbox } from '../src/app/workers';
-import { onPaymentSettled } from '../src/modules/booking/settlement-reaction';
+import { catchUpSettlements, onPaymentSettled } from '../src/modules/booking/settlement-reaction';
+import { logger } from '../src/infra/logger';
+import { notify } from '../src/modules/notification/service';
 import { acceptedBooking, createTestEnv, lender, returnedBooking, runScheduledJobs, runWorkers, type TestDeps } from '../src/dev/scenario';
 import { isAppError } from '../src/shared/errors';
 
@@ -175,5 +177,30 @@ describe('payment.booking.settled that does not fit the booking', () => {
 
   it('ignores an unreadable payload without throwing', async () => {
     expect(await onPaymentSettled(deps, message({ bookingId: 'bk_x' }))).toBe('ignored');
+  });
+});
+
+describe('review follow-ups', () => {
+  it('notify does not mark a message handled when it had nothing to send', async () => {
+    const id = `m_${Math.random()}`;
+    await notify(deps, { id, topic: 'booking.settled', key: 'bk_unknown', payload: { bookingId: 'bk_unknown', settlementId: 's', balanceDue: 0, occurredAt: '' }, publishedAt: new Date() });
+    const { rows } = await deps.pool.query('SELECT 1 FROM processed_messages WHERE message_id = $1', [id]);
+    expect(rows).toHaveLength(0);
+  });
+
+  it('the hourly catch-up only picks bookings that are returned', async () => {
+    const { bookingId } = await acceptedBooking(deps, { pricePerDay: 20_000 });
+    await deps.pool.query(
+      `INSERT INTO settlements (id, booking_id, status, plan, outcome, created_by, created_at, closed_at)
+       VALUES ($1, $2, 'COMPLETED', '{}', '{"balanceDue":0}', 'u_lender', now(), now())`,
+      [`stl_${bookingId}`, bookingId],
+    );
+    const errors = vi.spyOn(logger, 'error');
+    try {
+      await catchUpSettlements(deps);
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      errors.mockRestore();
+    }
   });
 });
