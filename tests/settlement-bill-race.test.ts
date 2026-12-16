@@ -189,3 +189,44 @@ describe('a lost or repeated bus message', () => {
     await expectBillCollected(bookingId);
   });
 });
+
+describe('a bill lowered while money is moving', () => {
+  it('is redelivered and refunded when the booking was busy with another money operation', async () => {
+    const bookingId = await settledWithDamage();
+    await lower(bookingId, 10_000);
+    await drainOutbox(deps);
+    // Another money operation holds the booking while the message arrives.
+    const other = await deps.pool.connect();
+    try {
+      await other.query('SELECT pg_advisory_lock(hashtext($1))', [`money:${bookingId}`]);
+      await deps.bus.deliver(deps);
+    } finally {
+      await other.query('SELECT pg_advisory_unlock(hashtext($1))', [`money:${bookingId}`]);
+      other.release();
+    }
+    // No hourly job: the bus delivers the message again and it is handled then.
+    await runWorkers(deps);
+    expect((await getPaymentSummary(deps, renter, { bookingId })).refunded).toBe(10_000);
+  });
+
+  it('is refunded by the settlement itself when lowered while payment calls the provider', async () => {
+    const { bookingId } = await returnedBooking(deps, terms);
+    const release = deps.provider.cancelPaymentIntent.bind(deps.provider);
+    let lowered: Promise<string> | undefined;
+    deps.provider.cancelPaymentIntent = async (input) => {
+      lowered ??= code(lower(bookingId, 5_000));
+      await lowered;
+      return release(input);
+    };
+    let s;
+    try {
+      s = await settleBooking(deps, lender, { bookingId });
+    } finally {
+      deps.provider.cancelPaymentIntent = release;
+    }
+    expect(await lowered).toBe('ok');
+    // Before any bus message or hourly job: the settlement closed on the bill as it was when it finished.
+    expect([s.plan.chargesTotal, s.outcome?.chargesTotal]).toEqual([25_000, 20_000]);
+    expect((await getPaymentSummary(deps, renter, { bookingId })).refunded).toBe(5_000);
+  });
+});
