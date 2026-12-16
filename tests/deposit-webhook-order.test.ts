@@ -112,15 +112,18 @@ describe('deposits already stuck before the fix', () => {
     expect(await depositLabel(bookingId)).toBe('Cancelled');
   });
 
-  it('settlement still runs when the provider cannot be asked (the hold stays as projected)', async () => {
+  it('settlement refuses to run when the provider cannot be asked, and works on retry', async () => {
     const { bookingId } = await stuckInProcessing();
+    // Settling on the stale projection is the BE-1 bug itself (renter billed, hold left on the card): fail instead.
     const spy = vi.spyOn(deps.provider, 'retrievePaymentIntent').mockRejectedValueOnce(new Error('provider timeout'));
     try {
-      const s = await returnAndSettleWithDamage(bookingId, 30_000);
-      expect(s.status).toBe('COMPLETED');
+      await expect(returnAndSettleWithDamage(bookingId, 30_000)).rejects.toThrow('provider timeout');
     } finally {
       spy.mockRestore();
     }
+    const s = await settleBooking(deps, lender, { bookingId });
+    expect(s.plan.steps.map((x) => [x.type, x.amount])).toEqual([['CAPTURE_HOLD', 30_000]]);
+    expect([s.status, s.outcome?.balanceDue]).toEqual(['COMPLETED', 0]);
   });
 
   it("the provider's answer wins even in the same second as the stuck status", async () => {

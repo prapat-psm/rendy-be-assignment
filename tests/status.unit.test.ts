@@ -30,6 +30,12 @@ describe('shouldApplyStatus', () => {
     expect(shouldApplyStatus({ currentStatus: 'processing', currentAt: 100, incomingStatus: 'requires_payment_method', incomingAt: 101 })).toBe(true);
   });
 
+  it("in the same second, a status read from the provider wins over a webhook's, even backwards", () => {
+    expect(shouldApplyStatus({ currentStatus: 'processing', currentAt: 100, incomingStatus: 'requires_payment_method', incomingAt: 100, source: 'provider_read' })).toBe(true);
+    expect(shouldApplyStatus({ currentStatus: 'processing', currentAt: 100, incomingStatus: 'requires_payment_method', incomingAt: 99, source: 'provider_read' })).toBe(false);
+    expect(shouldApplyStatus({ currentStatus: 'canceled', currentAt: 100, incomingStatus: 'requires_capture', incomingAt: 100, source: 'provider_read' })).toBe(false);
+  });
+
   it('ignores the same status again', () => {
     expect(shouldApplyStatus({ currentStatus: 'succeeded', currentAt: 100, incomingStatus: 'succeeded', incomingAt: 100 })).toBe(false);
   });
