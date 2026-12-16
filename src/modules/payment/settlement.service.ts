@@ -1,4 +1,5 @@
 import type { Deps } from '../../app/deps';
+import type { BusMessage } from '../../infra/outbox/bus';
 import { withTransaction } from '../../infra/db/pool';
 import { logger } from '../../infra/logger';
 import { enqueue } from '../../infra/outbox/outbox';
@@ -167,22 +168,43 @@ async function finish(deps: Deps, settlementId: string, chargesTotal: Satang): P
 }
 
 /**
- * Money that moved after a settlement closed (a late webhook, a balance paid, a refund from the dashboard): square the
- * settlement up with the bill again. Refunds what is now overpaid, and records what is now due.
- * Skipped when another money operation holds the booking; the hourly job picks it up.
+ * Squares a settlement up with the bill and the ledger as they are now: refunds what the renter paid beyond the bill and
+ * records what is still due. Works from state, not from what changed, so running it again changes nothing. Call it
+ * holding the money lock.
+ */
+async function squareUp(deps: Deps, settlementId: string, bookingId: string): Promise<Settlement> {
+  const chargesTotal = (await chargesTotalOf(deps.pool, bookingId)) ?? 0;
+  const money = await loadBookingMoney(deps.pool, bookingId);
+  if (money.netPaid > chargesTotal) {
+    const plan = planSettlement({ chargesTotal, netPaid: money.netPaid, holds: [], refundable: money.charges.map((c) => ({ intentId: c.intentId, refundable: c.refundable })) });
+    for (const step of plan.steps) await executeStep(deps, settlementId, bookingId, step);
+  }
+  return finish(deps, settlementId, chargesTotal);
+}
+
+/**
+ * Money that moved after a settlement closed (a late webhook, a balance paid, a refund from the dashboard), or a bill
+ * that went down after it: square the settlement up again. Skipped when another money operation holds the booking;
+ * the hourly job picks it up.
  */
 export async function reconcileAfterSettlement(deps: Deps, bookingId: string): Promise<Settlement | null> {
   const settlement = await findSettlement(deps.pool, bookingId);
   if (!settlement || !isFinished(settlement)) return null;
-  return withMoneyLock(deps, bookingId, 'skip', async () => {
-    const chargesTotal = (await chargesTotalOf(deps.pool, bookingId)) ?? 0;
-    const money = await loadBookingMoney(deps.pool, bookingId);
-    if (money.netPaid > chargesTotal) {
-      const plan = planSettlement({ chargesTotal, netPaid: money.netPaid, holds: [], refundable: money.charges.map((c) => ({ intentId: c.intentId, refundable: c.refundable })) });
-      for (const step of plan.steps) await executeStep(deps, settlement.id, bookingId, step);
-    }
-    return finish(deps, settlement.id, chargesTotal);
-  });
+  return withMoneyLock(deps, bookingId, 'skip', () => squareUp(deps, settlement.id, bookingId));
+}
+
+/**
+ * Bus consumer for `bill.entry_added`. After a settlement the bill can only go down (the closure refuses the rest), and
+ * the renter is refunded the difference at once. Before a settlement there is nothing to do: it prices the bill when
+ * it runs.
+ */
+export async function onBillEntryAdded(deps: Deps, message: BusMessage): Promise<'reconciled' | 'ignored'> {
+  const bookingId = (message.payload as { bookingId?: unknown } | null)?.bookingId;
+  if (typeof bookingId !== 'string') {
+    logger.error('bill.entry_added: unreadable payload', { messageId: message.id });
+    return 'ignored';
+  }
+  return (await reconcileAfterSettlement(deps, bookingId)) ? 'reconciled' : 'ignored';
 }
 
 /** Hourly backstop: settled bookings with money recorded after their settlement last closed. */

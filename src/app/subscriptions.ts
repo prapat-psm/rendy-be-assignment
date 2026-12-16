@@ -3,6 +3,7 @@ import { Topic } from '../shared/events';
 import type { Deps } from './deps';
 import { notify } from '../modules/notification/service';
 import { releaseHoldsOnCancel } from '../modules/payment/cancellation';
+import { onBillEntryAdded } from '../modules/payment/settlement.service';
 import { onPaymentSettled } from '../modules/booking/settlement-reaction';
 
 /**
@@ -10,6 +11,9 @@ import { onPaymentSettled } from '../modules/booking/settlement-reaction';
  */
 export const SUBSCRIPTIONS: readonly Subscription<Deps>[] = [
   { name: 'payment.release-holds-on-cancel', topic: Topic.BookingCancelled, handle: releaseHoldsOnCancel },
+
+  // A bill lowered after its settlement: payment refunds the difference (BE-5).
+  { name: 'payment.square-up-on-bill-change', topic: Topic.BillEntryAdded, handle: onBillEntryAdded },
 
   { name: 'notification.booking-accepted', topic: Topic.BookingAccepted, handle: notify },
   { name: 'notification.booking-declined', topic: Topic.BookingDeclined, handle: notify },
