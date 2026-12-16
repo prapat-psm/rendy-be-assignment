@@ -18,10 +18,14 @@ Fill in one section per ticket. Short is fine; specific is better. Point at file
 
 ## BE-3: Renter told the lender charged extra damage after a partial deposit deduction
 
-- **Cause:**
+- **Cause:** With our account configuration the provider answers a partial capture with its own Refund object for the uncaptured part of the hold (no metadata of ours, webhook ~71 s later). `applyRefund` (`src/modules/payment/ledger.repository.ts`) booked it as a `REFUND`, but the ledger already had that money as `HOLD_RELEASED` from the captured PaymentIntent. So the ฿700 was counted twice: net paid = 25000 + 30000 - 70000 = -15000, the post-settlement reconcile set balance due to 70000 ("extra damage of ฿700.00"), and `isOutsideRefund` (no metadata) put it in `outside_refunds`. The existing settlement test passed only because it never delivered the webhooks.
 - **Fix:**
-- **Tests added:**
-- **What I would do next:** (for example: bookings already affected in production)
+  - `isHoldRemainderRefund` in `src/modules/payment/ledger.ts` recognises the remainder by what only it has together: no app metadata, on a hold whose capture the ledger knows, for exactly the `HOLD_RELEASED` amount, created within 5 minutes of the capture, and at most one per hold. A dashboard refund on the captured part (different amount, or later) is still a `REFUND` and still alerts ops.
+  - Such a Refund is recorded as a new ledger kind `HOLD_REMAINDER_REFUND` (migration `007_hold_remainder_refund.sql` widens the CHECK). `bookingMoney` ignores it, so it moves no money, but the refund is "known": `isRefundBooked` counts it, webhooks are idempotent on it, and it is never sent to `outside_refunds`.
+  - `syncRefundsBeforeRefund` (`refund-guard.ts`) leaves these refunds out of the provider's refunded total, otherwise every refund of ours on a partly captured deposit would fail with `LedgerBehindProvider`.
+  - Accounts that do not send a remainder Refund are unaffected: nothing new is recorded.
+- **Tests added:** `tests/partial-deduction.test.ts` (the ticket's booking end to end with webhooks delivered after 71 s: renter message, net paid 55000, balance 0, no BALANCE intent, no outside refund, ledger has no REFUND; same with webhooks reversed and delivered twice; the refund guard before the remainder webhook arrives; a later dashboard refund on the captured part still alerts). `tests/hold-remainder.unit.test.ts` (classification rules and that the fact moves no money). All 4 integration tests fail on the old code. Built test first (red, then green) in three cycles; the commit history shows each failing test before its fix.
+- **What I would do next:** Repair bookings already affected: find `REFUND` entries with no app metadata on DEPOSIT intents whose amount equals that intent's `HOLD_RELEASED` and were created at the capture; move them to `HOLD_REMAINDER_REFUND` in a one-off migration (not an edit of the append-only ledger in code), close their `outside_refunds` rows, re-run `reconcileAfterSettlement` so the settlement outcome drops the false balance, cancel any open BALANCE PaymentIntent, and tell those renters. Also ask the provider whether the remainder Refund carries a marker we could match on instead of amount and time, and whether we can turn that account setting off.
 
 ## BE-4: Fully refunded booking still shows ฿0.01 of platform fee
 
