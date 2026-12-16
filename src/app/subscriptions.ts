@@ -3,6 +3,7 @@ import { Topic } from '../shared/events';
 import type { Deps } from './deps';
 import { notify } from '../modules/notification/service';
 import { releaseHoldsOnCancel } from '../modules/payment/cancellation';
+import { onPaymentSettled } from '../modules/booking/settlement-reaction';
 
 /**
  * Who reacts to what. A consumer added here gets every message of its topic at least once (see infra/outbox/bus.ts).
@@ -16,5 +17,5 @@ export const SUBSCRIPTIONS: readonly Subscription<Deps>[] = [
   { name: 'notification.booking-settled', topic: Topic.BookingSettled, handle: notify },
   { name: 'notification.bill-entry-added', topic: Topic.BillEntryAdded, handle: notify },
 
-  // TODO(booking): subscribe the settlement reaction (modules/booking/settlement-reaction.ts) once it has been reviewed.
+  { name: 'booking.settlement-reaction', topic: Topic.PaymentBookingSettled, handle: onPaymentSettled },
 ];
