@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { addBillEntry } from '../src/api/bill';
 import { getBooking } from '../src/api/bookings';
 import { settleBooking } from '../src/api/payments';
+import { drainOutbox } from '../src/app/workers';
 import { createTestEnv, lender, returnedBooking, runWorkers, type TestDeps } from '../src/dev/scenario';
 import { isAppError } from '../src/shared/errors';
 
@@ -9,6 +10,8 @@ let deps: TestDeps;
 let close: () => Promise<void>;
 beforeAll(async () => ({ deps, close } = await createTestEnv()));
 afterAll(() => close());
+
+const isPaymentSettled = (bookingId: string) => (m: { topic: string; key: string }) => m.topic === 'payment.booking.settled' && m.key === bookingId;
 
 const code = (p: Promise<unknown>) => p.then(() => 'ok', (e) => (isAppError(e) ? e.code : String(e)));
 
@@ -63,4 +66,32 @@ describe('a settled booking is completed', () => {
     expect(await code(addBillEntry(deps, lender, { bookingId, kind: 'DAMAGE', amount: 5_000 }))).toBe('CONFLICT');
   });
 
+});
+
+/** Settles a returned booking and publishes payment's announcement, without delivering it yet. */
+async function settleAndPublish() {
+  const { bookingId } = await returnedBooking(deps, { pricePerDay: 20_000, deposit: 10_000 });
+  await settleBooking(deps, lender, { bookingId });
+  await drainOutbox(deps);
+  expect(deps.bus.published.filter(isPaymentSettled(bookingId))).toHaveLength(1);
+  return bookingId;
+}
+
+describe('payment.booking.settled delivered more than once', () => {
+  it('a later redelivery changes nothing', async () => {
+    const bookingId = await settleAndPublish();
+    await runWorkers(deps);
+    deps.bus.redeliver(isPaymentSettled(bookingId));
+    await runWorkers(deps);
+    expect(await completion(bookingId)).toEqual(completed());
+  });
+
+  it('three copies handled at the same moment settle the booking once', async () => {
+    const bookingId = await settleAndPublish();
+    deps.bus.redeliver(isPaymentSettled(bookingId));
+    deps.bus.redeliver(isPaymentSettled(bookingId));
+    await deps.bus.deliver(deps, { concurrency: 8 });
+    await runWorkers(deps);
+    expect(await completion(bookingId)).toEqual(completed());
+  });
 });
