@@ -6,7 +6,7 @@ import { conflict, forbidden, notFound } from '../../shared/errors';
 import { Topic } from '../../shared/events';
 import { newId } from '../../shared/ids';
 import type { Satang } from '../../shared/money';
-import { chargesTotalOf } from '../bill/repository';
+import { chargesTotalOf, closeBill } from '../bill/repository';
 import { bookingWithPhase, type Ctx } from '../booking/service';
 import { platformFee } from './fees';
 import { applyPaymentIntent, applyRefund, chargesOf, lastLedgerId, loadBookingMoney } from './ledger.repository';
@@ -73,7 +73,10 @@ export async function settleBooking(deps: Deps, ctx: Ctx, input: { bookingId: st
     const existing = await findSettlement(deps.pool, booking.id);
     if (existing && isFinished(existing)) return existing;
 
-    const chargesTotal = (await chargesTotalOf(deps.pool, booking.id)) ?? 0;
+    // Close the bill and read it in one transaction under the booking row lock: no entry can be added after this
+    // read, and every entry committed before it is in chargesTotal.
+    const id = existing?.id ?? newId('stl');
+    const { chargesTotal } = await withTransaction(deps.pool, (tx) => closeBill(tx, { bookingId: booking.id, settlementId: id, at: deps.clock.now() }));
     const money = await loadBookingMoney(deps.pool, booking.id);
     const charges = await chargesOf(deps.pool, booking.id);
     const holds = charges
@@ -86,7 +89,6 @@ export async function settleBooking(deps: Deps, ctx: Ctx, input: { bookingId: st
       refundable: money.charges.map((c) => ({ intentId: c.intentId, refundable: c.refundable })),
     });
 
-    const id = existing?.id ?? newId('stl');
     await deps.pool.query(
       `INSERT INTO settlements (id, booking_id, status, plan, created_by, created_at) VALUES ($1, $2, 'EXECUTING', $3, $4, $5)
        ON CONFLICT (booking_id) DO UPDATE SET status = 'EXECUTING', plan = EXCLUDED.plan, outcome = NULL`,
