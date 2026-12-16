@@ -1,0 +1,61 @@
+import type { Deps } from '../../app/deps';
+import type { BusMessage } from '../../infra/outbox/bus';
+import { Topic, type BillEntryAddedPayload, type BookingEventPayload, type BookingSettledPayload } from '../../shared/events';
+import { formatTHB } from '../../shared/money';
+
+type Note = { userId: string; kind: string; body: string };
+
+async function participants(deps: Deps, bookingId: string): Promise<{ renterId: string; lenderId: string } | null> {
+  const { rows } = await deps.pool.query<{ renter_id: string; lender_id: string }>('SELECT renter_id, lender_id FROM bookings WHERE id = $1', [bookingId]);
+  return rows[0] ? { renterId: rows[0].renter_id, lenderId: rows[0].lender_id } : null;
+}
+
+async function compose(deps: Deps, message: BusMessage): Promise<Note[]> {
+  switch (message.topic) {
+    case Topic.BookingAccepted: {
+      const p = message.payload as BookingEventPayload;
+      return [{ userId: p.renterId, kind: 'booking_accepted', body: 'Your booking was approved. Pay now to confirm it.' }];
+    }
+    case Topic.BookingDeclined: {
+      const p = message.payload as BookingEventPayload;
+      return [{ userId: p.renterId, kind: 'booking_declined', body: 'The lender declined your booking request.' }];
+    }
+    case Topic.BookingCancelled: {
+      const p = message.payload as BookingEventPayload;
+      const other = p.actorId === p.renterId ? p.lenderId : p.renterId;
+      return [{ userId: other, kind: 'booking_cancelled', body: 'The booking was cancelled.' }];
+    }
+    case Topic.BookingSettled: {
+      const p = message.payload as BookingSettledPayload;
+      const who = await participants(deps, p.bookingId);
+      if (!who) return [];
+      const extra = p.balanceDue > 0 ? ` A balance of ${formatTHB(p.balanceDue)} is due.` : '';
+      return [
+        { userId: who.renterId, kind: 'booking_completed', body: `Your rental is complete.${extra}` },
+        { userId: who.lenderId, kind: 'booking_completed', body: 'The rental is complete and settled.' },
+      ];
+    }
+    case Topic.BillEntryAdded: {
+      const p = message.payload as BillEntryAddedPayload;
+      const who = await participants(deps, p.bookingId);
+      if (!who) return [];
+      return [{ userId: who.renterId, kind: 'bill_changed', body: `The lender updated your bill (${p.kind} ${formatTHB(p.amount)}).` }];
+    }
+    default:
+      return [];
+  }
+}
+
+/** Sends (stores) the notification a bus message calls for. A repeated message would notify twice; tolerated for now. */
+export async function notify(deps: Deps, message: BusMessage): Promise<void> {
+  const bookingId = (message.payload as { bookingId: string }).bookingId;
+  for (const note of await compose(deps, message)) {
+    await deps.pool.query('INSERT INTO notifications (user_id, booking_id, kind, body, created_at) VALUES ($1, $2, $3, $4, $5)', [
+      note.userId,
+      bookingId,
+      note.kind,
+      note.body,
+      deps.clock.now(),
+    ]);
+  }
+}

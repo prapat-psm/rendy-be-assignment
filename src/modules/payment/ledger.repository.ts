@@ -1,0 +1,168 @@
+import type { Deps } from '../../app/deps';
+import type { PoolClient, Queryable } from '../../infra/db/pool';
+import { logger } from '../../infra/logger';
+import type { PaymentIntent, Refund } from '../../infra/provider/types';
+import type { Satang } from '../../shared/money';
+import { bookingMoney, factsFromIntent, factsFromRefund, type BookingMoney, type LedgerEntry, type LedgerFact, type LedgerKind } from './ledger';
+import { isOutsideRefund } from './refund-origin';
+import { shouldApplyStatus, statusRank } from './status';
+
+export type ChargePurpose = 'RENT' | 'DEPOSIT' | 'BALANCE';
+
+export type Charge = {
+  id: string;
+  bookingId: string;
+  purpose: ChargePurpose;
+  intentId: string;
+  amount: Satang;
+  status: string;
+  statusAt: number | null;
+  createdAt: Date;
+};
+
+type ChargeRow = { id: string; booking_id: string; purpose: ChargePurpose; intent_id: string; amount: number; status: string; status_at: number | null; created_at: Date };
+
+const toCharge = (r: ChargeRow): Charge => ({
+  id: r.id,
+  bookingId: r.booking_id,
+  purpose: r.purpose,
+  intentId: r.intent_id,
+  amount: r.amount,
+  status: r.status,
+  statusAt: r.status_at === null ? null : Number(r.status_at),
+  createdAt: r.created_at,
+});
+
+export async function chargesOf(db: Queryable, bookingId: string): Promise<Charge[]> {
+  const { rows } = await db.query<ChargeRow>(
+    `SELECT * FROM payment_charges WHERE booking_id = $1 ORDER BY created_at, array_position(ARRAY['RENT', 'DEPOSIT', 'BALANCE'], purpose), id`,
+    [bookingId],
+  );
+  return rows.map(toCharge);
+}
+
+export async function findCharge(db: Queryable, id: string): Promise<Charge | null> {
+  const { rows } = await db.query<ChargeRow>('SELECT * FROM payment_charges WHERE id = $1', [id]);
+  return rows[0] ? toCharge(rows[0]) : null;
+}
+
+export async function lockChargeByIntent(tx: PoolClient, intentId: string): Promise<Charge | null> {
+  const { rows } = await tx.query<ChargeRow>('SELECT * FROM payment_charges WHERE intent_id = $1 FOR UPDATE', [intentId]);
+  return rows[0] ? toCharge(rows[0]) : null;
+}
+
+type EntryRow = { id: number; booking_id: string; intent_id: string; kind: LedgerKind; object_id: string; amount: number; platform_fee: number; occurred_at: Date };
+
+const toEntry = (r: EntryRow): LedgerEntry => ({
+  id: Number(r.id),
+  bookingId: r.booking_id,
+  intentId: r.intent_id,
+  kind: r.kind,
+  objectId: r.object_id,
+  amount: r.amount,
+  platformFee: r.platform_fee,
+  occurredAt: r.occurred_at,
+});
+
+export async function ledgerOf(db: Queryable, bookingId: string): Promise<LedgerEntry[]> {
+  const { rows } = await db.query<EntryRow>('SELECT * FROM ledger_entries WHERE booking_id = $1 ORDER BY id', [bookingId]);
+  return rows.map(toEntry);
+}
+
+export async function intentLedger(db: Queryable, intentId: string): Promise<LedgerEntry[]> {
+  const { rows } = await db.query<EntryRow>('SELECT * FROM ledger_entries WHERE intent_id = $1 ORDER BY id', [intentId]);
+  return rows.map(toEntry);
+}
+
+export async function loadBookingMoney(db: Queryable, bookingId: string): Promise<BookingMoney> {
+  return bookingMoney(await ledgerOf(db, bookingId));
+}
+
+/** The newest ledger entry id of a booking, 0 when there is none. Settlements remember it as their checkpoint. */
+export async function lastLedgerId(db: Queryable, bookingId: string): Promise<number> {
+  const { rows } = await db.query<{ id: number | null }>('SELECT max(id) AS id FROM ledger_entries WHERE booking_id = $1', [bookingId]);
+  return Number(rows[0]?.id ?? 0);
+}
+
+export async function isRefundBooked(db: Queryable, refundId: string): Promise<boolean> {
+  const { rowCount } = await db.query(`SELECT 1 FROM ledger_entries WHERE kind = 'REFUND' AND object_id = $1`, [refundId]);
+  return (rowCount ?? 0) > 0;
+}
+
+/** Inserts the facts the ledger does not have yet. Returns the ones inserted. */
+async function recordFacts(tx: PoolClient, charge: Charge, facts: LedgerFact[], at: Date): Promise<LedgerFact[]> {
+  if (facts.length === 0) return [];
+  // Booking takes its row FOR UPDATE when it changes the booking (cancel, accept, ...). Money recorded for a booking
+  // holds it FOR SHARE, so the two take turns and each sees the other's committed work.
+  await tx.query('SELECT id FROM bookings WHERE id = $1 FOR SHARE', [charge.bookingId]);
+  const inserted: LedgerFact[] = [];
+  for (const f of facts) {
+    const { rowCount } = await tx.query(
+      `INSERT INTO ledger_entries (booking_id, intent_id, kind, object_id, amount, platform_fee, occurred_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (kind, object_id) DO NOTHING`,
+      [charge.bookingId, f.intentId, f.kind, f.objectId, f.amount, f.platformFee, at],
+    );
+    if (rowCount) inserted.push(f);
+  }
+  return inserted;
+}
+
+/**
+ * Applies a PaymentIntent snapshot (from a webhook or an API response): moves the status projection if the snapshot is
+ * newer, and records the money facts it proves. `at` is the provider time of the snapshot, in whole seconds.
+ */
+export async function applyPaymentIntent(
+  tx: PoolClient,
+  pi: PaymentIntent,
+  at: number,
+): Promise<{ bookingId: string; inserted: LedgerFact[] } | null> {
+  const charge = await lockChargeByIntent(tx, pi.id);
+  if (!charge) return null;
+  if (shouldApplyStatus({ currentStatus: charge.status, currentAt: charge.statusAt, incomingStatus: pi.status, incomingAt: at })) {
+    if (statusRank(pi.status) < statusRank(charge.status)) {
+      logger.warn('payment status moved backwards', { chargeId: charge.id, from: charge.status, to: pi.status, at });
+    }
+    await tx.query('UPDATE payment_charges SET status = $2, status_at = $3 WHERE id = $1', [charge.id, pi.status, at]);
+  }
+  const holdKnown = (await intentLedger(tx, pi.id)).some((e) => e.kind === 'HOLD_PLACED');
+  const inserted = await recordFacts(tx, charge, factsFromIntent(pi, { holdKnown }), new Date(at * 1000));
+  return { bookingId: charge.bookingId, inserted };
+}
+
+export type RefundApplication =
+  | { status: 'applied'; bookingId: string; inserted: LedgerFact[] }
+  /** The refund is for a PaymentIntent we never created. */
+  | { status: 'parent_missing' }
+  /** Nothing captured on the PaymentIntent in the ledger yet (events arrive in any order): try again later. */
+  | { status: 'capture_pending' }
+  | { status: 'ignored' };
+
+/**
+ * Records a Refund. `providerFee` is the platform fee the provider says it gave back, read before the transaction; it is
+ * passed for refunds made outside the app, whose fee we did not choose.
+ */
+export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, refund: Refund, at: number, providerFee?: Satang): Promise<RefundApplication> {
+  if (!refund.paymentIntentId) return { status: 'ignored' };
+  const charge = await lockChargeByIntent(tx, refund.paymentIntentId);
+  if (!charge) return { status: 'parent_missing' };
+
+  const entries = await intentLedger(tx, refund.paymentIntentId);
+  const taken = entries.filter((e) => e.kind === 'PAYMENT' || e.kind === 'HOLD_CAPTURED');
+  const captured = taken.reduce((s, e) => s + e.amount, 0);
+  const fee = taken.reduce((s, e) => s + e.platformFee, 0);
+  const refundKnown = entries.some((e) => e.kind === 'REFUND' && e.objectId === refund.id);
+  if (captured === 0 && !refundKnown) return { status: 'capture_pending' };
+
+  let facts = factsFromRefund(refund, { captured, fee }, { refundKnown });
+  if (providerFee !== undefined) facts = facts.map((f) => (f.kind === 'REFUND' ? { ...f, platformFee: providerFee } : f));
+  const inserted = await recordFacts(tx, charge, facts, new Date(at * 1000));
+
+  if (inserted.some((f) => f.kind === 'REFUND') && isOutsideRefund(refund.metadata)) {
+    await tx.query(
+      `INSERT INTO outside_refunds (refund_id, booking_id, intent_id, amount, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+      [refund.id, charge.bookingId, refund.paymentIntentId, refund.amount, deps.clock.now()],
+    );
+    logger.warn('refund made outside the app', { refundId: refund.id, bookingId: charge.bookingId, amount: refund.amount });
+  }
+  return { status: 'applied', bookingId: charge.bookingId, inserted };
+}
