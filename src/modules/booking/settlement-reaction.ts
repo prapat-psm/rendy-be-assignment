@@ -4,6 +4,7 @@ import { logger } from '../../infra/logger';
 import type { BusMessage } from '../../infra/outbox/bus';
 import { enqueue } from '../../infra/outbox/outbox';
 import { Topic, type PaymentBookingSettledPayload } from '../../shared/events';
+import type { Satang } from '../../shared/money';
 import * as repo from './repository';
 
 function parse(payload: unknown): PaymentBookingSettledPayload | null {
@@ -23,6 +24,14 @@ export async function onPaymentSettled(deps: Deps, message: BusMessage): Promise
     logger.error('payment.booking.settled: unreadable payload', { messageId: message.id });
     return 'ignored';
   }
+  return applySettlement(deps, event);
+}
+
+/** Marks a booking settled, once. Shared by the bus handler and the hourly catch-up. */
+export async function applySettlement(
+  deps: Deps,
+  event: { bookingId: string; settlementId: string; balanceDue: Satang },
+): Promise<'applied' | 'duplicate' | 'ignored'> {
   const booking = await repo.findBooking(deps.pool, event.bookingId);
   if (!booking) {
     logger.error('payment.booking.settled: unknown booking', { bookingId: event.bookingId });
@@ -46,4 +55,28 @@ export async function onPaymentSettled(deps: Deps, message: BusMessage): Promise
     return true;
   });
   return applied ? 'applied' : 'duplicate';
+}
+
+/**
+ * Hourly backstop for a lost `payment.booking.settled`: every finished settlement whose booking is still OPEN is
+ * applied through `applySettlement`, so it is safe alongside a late copy of the message.
+ */
+export async function catchUpSettlements(deps: Deps): Promise<{ applied: number; errors: number }> {
+  const { rows } = await deps.pool.query<{ booking_id: string; id: string; balance_due: number | null }>(
+    `SELECT s.booking_id, s.id, (s.outcome->>'balanceDue')::bigint AS balance_due
+       FROM settlements s JOIN bookings b ON b.id = s.booking_id
+      WHERE s.status IN ('COMPLETED', 'COMPLETED_BALANCE_DUE') AND b.settlement_status = 'OPEN'`,
+  );
+  let applied = 0;
+  let errors = 0;
+  for (const r of rows) {
+    try {
+      const result = await applySettlement(deps, { bookingId: r.booking_id, settlementId: r.id, balanceDue: Number(r.balance_due ?? 0) });
+      if (result === 'applied') applied += 1;
+    } catch (err) {
+      errors += 1;
+      logger.error('settlement catch-up failed; will retry', { bookingId: r.booking_id, error: String(err) });
+    }
+  }
+  return { applied, errors };
 }

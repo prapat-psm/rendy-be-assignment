@@ -1,5 +1,6 @@
 import { claimUnpublished } from '../infra/outbox/outbox';
 import { logger } from '../infra/logger';
+import { catchUpSettlements } from '../modules/booking/settlement-reaction';
 import { reconcileSettledBookings } from '../modules/payment/settlement.service';
 import type { Deps } from './deps';
 
@@ -26,8 +27,10 @@ export async function runWorkers(deps: Deps, opts: { maxRounds?: number } = {}):
 }
 
 /** The hourly jobs. */
-export async function runScheduledJobs(deps: Deps): Promise<{ reconciled: number; errors: number }> {
+export async function runScheduledJobs(deps: Deps): Promise<{ reconciled: number; settlementsCaughtUp: number; errors: number }> {
   const result = await reconcileSettledBookings(deps);
   if (result.errors) logger.warn('scheduled reconcile had errors', result);
-  return { reconciled: result.checked, errors: result.errors };
+  const caughtUp = await catchUpSettlements(deps);
+  if (caughtUp.errors) logger.warn('settlement catch-up had errors', caughtUp);
+  return { reconciled: result.checked, settlementsCaughtUp: caughtUp.applied, errors: result.errors + caughtUp.errors };
 }
