@@ -119,3 +119,14 @@ describe('a handler that crashes halfway', () => {
     expect(await completion(bookingId)).toEqual(completed());
   });
 });
+
+describe('booking.settled delivered more than once', () => {
+  it('two copies at the same moment notify each side once', async () => {
+    const bookingId = await settleAndPublish();
+    await deps.bus.deliver(deps);
+    await drainOutbox(deps);
+    deps.bus.redeliver((m) => m.topic === 'booking.settled' && m.key === bookingId);
+    await deps.bus.deliver(deps, { concurrency: 8 });
+    expect(await completion(bookingId)).toEqual(completed());
+  });
+});
