@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { addBillEntry, getBill } from '../src/api/bill';
 import { getBooking } from '../src/api/bookings';
 import { getPaymentSummary, settleBooking } from '../src/api/payments';
+import { drainOutbox } from '../src/app/workers';
 import { chargeDamage, createTestEnv, deliverWebhooks, lender, renter, returnedBooking, runScheduledJobs, runWorkers, type TestDeps } from '../src/dev/scenario';
 import { isAppError } from '../src/shared/errors';
 
@@ -139,6 +140,52 @@ describe('after the settlement the bill can go down, not up', () => {
     await runWorkers(deps);
     const summary = await getPaymentSummary(deps, renter, { bookingId });
     expect([summary.refunded, summary.balanceDue]).toEqual([0, 20_000]);
+    await expectBillCollected(bookingId);
+  });
+});
+
+describe('a lost or repeated bus message', () => {
+  it('still refunds when the bus drops the bill message: the hourly job squares up', async () => {
+    const bookingId = await settledWithDamage();
+    await lower(bookingId, 10_000);
+    await drainOutbox(deps);
+    expect(deps.bus.dropPending((m) => m.topic === 'bill.entry_added' && m.key === bookingId)).toBeGreaterThan(0);
+    await runWorkers(deps);
+    expect((await getPaymentSummary(deps, renter, { bookingId })).refunded).toBe(0);
+
+    await runScheduledJobs(deps);
+    await deliverWebhooks(deps);
+    expect((await getPaymentSummary(deps, renter, { bookingId })).refunded).toBe(10_000);
+    await expectBillCollected(bookingId);
+  });
+
+  it('collects an entry lost before this fix (bill above what the settlement priced) in the hourly job', async () => {
+    const { bookingId } = await returnedBooking(deps, terms);
+    await settleBooking(deps, lender, { bookingId });
+    await settleDown();
+    // What production has today: an entry that slipped in after the settlement read the bill.
+    await deps.pool.query(
+      `INSERT INTO bill_entries (booking_id, kind, amount, note, created_by, created_at) VALUES ($1, 'DAMAGE', 20000, 'lost entry', $2, now())`,
+      [bookingId, lender.userId],
+    );
+    await runScheduledJobs(deps);
+    const summary = await getPaymentSummary(deps, renter, { bookingId });
+    expect([summary.settlement?.status, summary.balanceDue]).toEqual(['COMPLETED_BALANCE_DUE', 20_000]);
+    await expectBillCollected(bookingId);
+  });
+
+  it('refunds once when the message is delivered three times at the same moment', async () => {
+    const bookingId = await settledWithDamage();
+    await lower(bookingId, 10_000);
+    await drainOutbox(deps);
+    deps.bus.redeliver((m) => m.topic === 'bill.entry_added' && m.key === bookingId);
+    deps.bus.redeliver((m) => m.topic === 'bill.entry_added' && m.key === bookingId);
+    await deps.bus.deliver(deps, { concurrency: 8 });
+    await runWorkers(deps);
+    await deliverWebhooks(deps);
+
+    const refunds = await deps.pool.query(`SELECT amount FROM ledger_entries WHERE booking_id = $1 AND kind = 'REFUND'`, [bookingId]);
+    expect(refunds.rows.map((r) => r.amount)).toEqual([10_000]);
     await expectBillCollected(bookingId);
   });
 });
