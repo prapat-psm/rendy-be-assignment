@@ -230,3 +230,24 @@ describe('a bill lowered while money is moving', () => {
     expect((await getPaymentSummary(deps, renter, { bookingId })).refunded).toBe(5_000);
   });
 });
+
+describe('review follow-ups', () => {
+  it('leaves the bill open when the settlement cannot be recorded', async () => {
+    const { bookingId } = await returnedBooking(deps, terms);
+    // The settlement row cannot be written for this booking (a database error, a crash between steps).
+    await deps.pool.query(`CREATE OR REPLACE FUNCTION refuse_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.booking_id = '${bookingId}' THEN RAISE EXCEPTION 'settlement write failed'; END IF; RETURN NEW; END $$`);
+    await deps.pool.query('CREATE TRIGGER refuse_settlement BEFORE INSERT ON settlements FOR EACH ROW EXECUTE FUNCTION refuse_settlement()');
+    try {
+      expect(await code(settleBooking(deps, lender, { bookingId }))).toContain('settlement write failed');
+    } finally {
+      await deps.pool.query('DROP TRIGGER refuse_settlement ON settlements');
+    }
+    // No settlement exists, so the lender can still add damage, and the next Settle collects it.
+    expect(await code(chargeDamage(deps, bookingId, 20_000))).toBe('ok');
+    const s = await settleBooking(deps, lender, { bookingId });
+    expect(s.plan.chargesTotal).toBe(45_000);
+    const { rows } = await deps.pool.query('SELECT settlement_id FROM bill_closures WHERE booking_id = $1', [bookingId]);
+    expect(rows.map((r) => r.settlement_id)).toEqual([s.id]);
+  });
+});
