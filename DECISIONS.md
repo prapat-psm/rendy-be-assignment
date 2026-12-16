@@ -36,12 +36,19 @@ Worked test first: each behaviour below has a red commit (test watched failing f
   - A reversal takes back the `platform_fee` stored on that refund's REFUND entry.
   - `providerFeeReturned` reads `provider.refundFeeReturned` for every refund we record (webhook, pre-refund sync, lender refund, settlement refund), before the transaction. The provider's figure wins; the rule is the fallback. In the webhook path a failed read throws, so the provider redelivers. Right after our own `createRefund` a failed read falls back to the rule: the money has moved and must be recorded.
   - No migration: the schema is unchanged.
+  - If the ledger already shows more fee returned than taken on a charge (only possible with data recorded by the old rule), `applyRefund` logs a warning with the intent and refund ids instead of silently clamping the remainder to 0.
+- **Risks accepted (from review):**
+  - Fallback after our own refund: if the provider fee read fails *and* a dashboard refund on the same charge has not reached the ledger yet, the rule can pick the wrong refund as the one that empties the charge (1 satang off), and the later webhook does not correct it because the refund is already booked. Needs two rare events at once; the fallback logs a warning with the refund id, which is what the reconciliation below would start from. The alternative (re-read the provider fee on every redelivered webhook and append a correction) costs a network call per redelivery and a new ledger kind; I would do it together with the backfill.
+  - Every unrecorded refund webhook now reads the fee from the provider (before: only dashboard refunds). If the provider API is down those webhooks answer 500 and are redelivered later, which is the existing retry contract; recording our own refunds in the request path does not depend on it (fallback). `syncRefundsBeforeRefund` reads only refunds the ledger does not have yet, so the extra calls under the money lock are the same N as the refunds it already had to record.
 - **Tests added:** `tests/refund-fees.test.ts`, each comparing our ledger with what the provider keeps:
   - the ticket case (three partial refunds, fee kept 0);
   - all three refunds fail, the last one to fail takes back 334 (fee kept 1000);
   - two refunds whose webhooks arrive newest first, then the one that emptied the charge fails (667 kept on both sides);
   - the fee read fails right after our refund: the refund is still recorded with the rule and ends correct;
   - seeded random sequences of app refunds, dashboard refunds and failures, checked after every step (fails on the original code).
+  - the same refund and failure webhooks delivered twice (under new event ids) change nothing;
+  - a ledger that already shows more fee returned than taken logs a warning.
+  - The fake provider implements the provider's documented rule; the tests prove we agree with that rule, not with the real provider's rounding in every case.
   - Unit tests for the rule and the reversal in `tests/ledger.unit.test.ts`.
 - **What I would do next:** backfill bookings already recorded: compare per charge `sum(REFUND.platform_fee) - sum(REFUND_REVERSED.platform_fee)` with the provider and append a correcting fact (append-only ledger, so a new kind such as `FEE_ADJUSTMENT`, which needs a migration extending the CHECK). With BE-3: the provider's own refund for the uncaptured part of a hold returns 0 fee, which the provider read now records; once BE-3 stops recording those as REFUND they also stop counting as live refunds in the rule.
 

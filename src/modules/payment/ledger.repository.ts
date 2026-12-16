@@ -159,6 +159,10 @@ export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, ref
   const live = entries.filter((e) => e.kind === 'REFUND' && e.objectId !== refund.id && !reversed.has(e.objectId));
   const refundedSoFar = live.reduce((s, e) => s + e.amount, 0);
   const feeReturnedSoFar = live.reduce((s, e) => s + e.platformFee, 0);
+  if (feeReturnedSoFar > fee) {
+    // Cannot happen if every refund was recorded with the provider's figure; seen only with data recorded by an older rule.
+    logger.warn('ledger shows more platform fee returned than taken', { intentId: refund.paymentIntentId, refundId: refund.id, fee, feeReturnedSoFar });
+  }
 
   let facts = factsFromRefund(refund, { captured, fee, refundedSoFar, feeReturnedSoFar }, { refundKnown, returnedFee: recorded?.platformFee });
   if (providerFee !== undefined) facts = facts.map((f) => (f.kind === 'REFUND' ? { ...f, platformFee: providerFee } : f));

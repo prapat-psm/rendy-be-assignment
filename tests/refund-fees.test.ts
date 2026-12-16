@@ -138,10 +138,10 @@ describe('platform fee returned on refunds (BE-4)', () => {
     const read = vi.spyOn(deps.provider, 'refundFeeReturned').mockRejectedValue(new Error('provider unavailable'));
     try {
       await refund(bookingId, chargeId, 6_668);
+      expect(warn).toHaveBeenCalledWith('ledger shows more platform fee returned than taken', expect.objectContaining({ intentId }));
     } finally {
       read.mockRestore();
       warn.mockRestore();
     }
-    expect(warn).toHaveBeenCalledWith('ledger shows more platform fee returned than taken', expect.objectContaining({ intentId }));
   });
 });
