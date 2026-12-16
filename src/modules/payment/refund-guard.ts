@@ -28,7 +28,9 @@ export async function syncRefundsBeforeRefund(deps: Deps, input: { bookingId: st
   }
   const money = await loadBookingMoney(deps.pool, input.bookingId);
   // The provider lists its own Refund for the uncaptured part of a hold too; that is not money refunded from the charge.
-  const remainders = new Set((await intentLedger(deps.pool, input.intentId)).filter((e) => e.kind === 'HOLD_REMAINDER_REFUND').map((e) => e.objectId));
+  const remainders = live.length
+    ? new Set((await intentLedger(deps.pool, input.intentId)).filter((e) => e.kind === 'HOLD_REMAINDER_REFUND').map((e) => e.objectId))
+    : new Set<string>();
   const providerRefunded = live.filter((r) => !remainders.has(r.id)).reduce((s, r) => s + r.amount, 0);
   const ledgerRefunded = money.charges.find((c) => c.intentId === input.intentId)?.refunded ?? 0;
   if (providerRefunded > ledgerRefunded) throw new LedgerBehindProvider(input.intentId);

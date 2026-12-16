@@ -157,6 +157,10 @@ export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, ref
   if (!refundKnown && isHoldRemainderRefund(refund, entries)) {
     // Not money back to the renter: the released part of a partial capture, already in the ledger as HOLD_RELEASED.
     const inserted = await recordFacts(tx, charge, [holdRemainderFact(refund)], new Date(at * 1000));
+    if (inserted.length) {
+      // Logged so a wrong match (a dashboard refund of the same amount) can be found and corrected later.
+      logger.warn('refund recorded as the uncaptured remainder of a hold', { refundId: refund.id, bookingId: charge.bookingId, intentId: refund.paymentIntentId, amount: refund.amount, created: refund.created });
+    }
     return { status: 'applied', bookingId: charge.bookingId, inserted };
   }
 

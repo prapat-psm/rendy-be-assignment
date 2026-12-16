@@ -66,10 +66,12 @@ export function factsFromIntent(pi: IntentSnapshot, opts: { holdKnown: boolean }
 export type RefundSnapshot = { id: string; paymentIntentId: string; status: string; amount: Satang; metadata?: Record<string, string> | null; created?: number };
 
 /**
- * How far apart (seconds) the capture and the provider's remainder Refund may be. The provider creates the remainder in
- * the capture call; our record of the capture can be a little later (our clock, after the API call returns).
+ * How far apart (seconds) the capture and the provider's remainder Refund may be, either way. The provider creates the
+ * remainder in the capture call itself (its webhook is what comes ~71 s later). Our record of the capture is the
+ * provider's event time or our clock right after the API call returns, so a few seconds either side; 60 s leaves room
+ * for a slow call while keeping a hand-made dashboard refund of the same amount unlikely to fall inside.
  */
-export const HOLD_REMAINDER_WINDOW_SECONDS = 300;
+export const HOLD_REMAINDER_WINDOW_SECONDS = 60;
 
 /**
  * Is this Refund the provider's own record of the uncaptured part of a partly captured hold?
@@ -81,10 +83,14 @@ export const HOLD_REMAINDER_WINDOW_SECONDS = 300;
  *
  * It is recognised by what only that object has together: no metadata of ours, on a hold whose capture the ledger
  * knows, for exactly the released amount, created at the capture (a dashboard refund of the same amount days later is
- * still an outside refund), and only one per hold.
+ * still an outside refund), still live (not failed or cancelled), and only one per hold.
+ *
+ * Known limitation: a dashboard refund of exactly the released amount within the window is taken for the remainder.
+ * That needs captured >= released and a refund within a minute of settlement; each match is logged with a warning.
  */
 export function isHoldRemainderRefund(refund: RefundSnapshot, intentEntries: readonly LedgerEntry[]): boolean {
   if (!isOutsideRefund(refund.metadata)) return false;
+  if (refund.status !== 'succeeded' && refund.status !== 'pending') return false;
   const of = (kind: LedgerKind) => intentEntries.filter((e) => e.kind === kind && e.intentId === refund.paymentIntentId);
   const captured = of('HOLD_CAPTURED')[0];
   const released = of('HOLD_RELEASED')[0];
