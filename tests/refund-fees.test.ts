@@ -41,4 +41,16 @@ describe('platform fee returned on refunds (BE-4)', () => {
     expect([summary.refunded, summary.netPaid, summary.platformFee]).toEqual([10_001, 0, 0]);
     expect(await providerFeeKept(intentId)).toBe(0);
   });
+
+  it('when every refund fails, the last one to fail takes back the remainder it returned', async () => {
+    const { bookingId, chargeId, intentId } = await paidBooking(10_001);
+    const ids = [];
+    for (const amount of [3_333, 3_333, 3_335]) ids.push((await refund(bookingId, chargeId, amount)).refundId);
+    await deliverWebhooks(deps);
+    for (const id of ids) await deps.provider.failRefund(id);
+    await deliverWebhooks(deps);
+
+    expect(await providerFeeKept(intentId)).toBe(1_000);
+    expect(await ledgerFeeKept(bookingId)).toBe(1_000);
+  });
 });

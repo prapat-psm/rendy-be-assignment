@@ -53,6 +53,13 @@ describe('factsFromRefund: the fee the provider returns (BE-4)', () => {
     const [fact] = factsFromRefund(refundOf('re_3', 3_335), { ...charge, refundedSoFar: 6_666, feeReturnedSoFar: 666 }, { refundKnown: false });
     expect(fact?.platformFee).toBe(334);
   });
+
+  it('a failed refund takes back exactly the fee it returned, whatever else is live on the charge now', () => {
+    // re_3 emptied the charge and returned 334; the refunds it was recorded after have since failed themselves.
+    const failed = { ...refundOf('re_3', 3_335), status: 'failed' };
+    const facts = factsFromRefund(failed, charge, { refundKnown: true, returnedFee: 334 });
+    expect(facts).toEqual([{ kind: 'REFUND_REVERSED', objectId: 're_3', intentId: 'pi_1', amount: 3_335, platformFee: 334 }]);
+  });
 });
 
 describe('bookingMoney', () => {
