@@ -52,7 +52,7 @@ export async function applySettlement(
     const phase = bookingPhase((await repo.listActivities(tx, booking.id)).map((a) => a.type));
     if (phase !== 'returned') {
       // Payment only settles returned bookings, so this is a bug elsewhere: leave the booking alone and say so.
-      logger.error('payment.booking.settled: booking is not returned', { bookingId: booking.id, phase });
+      logger.error('payment.booking.settled: booking is not returned', { bookingId: booking.id, settlementId: event.settlementId, phase });
       return 'ignored';
     }
     await repo.markSettled(tx, booking.id, event.settlementId, at);
@@ -68,6 +68,9 @@ export async function applySettlement(
   });
 }
 
+/** Settlements applied per hourly run, so a backlog is worked off over several runs instead of all at once. */
+const CATCH_UP_BATCH = 100;
+
 /**
  * Hourly backstop for a lost `payment.booking.settled`: every finished settlement whose booking is still OPEN is
  * applied through `applySettlement`, so it is safe alongside a late copy of the message.
@@ -76,7 +79,13 @@ export async function catchUpSettlements(deps: Deps): Promise<{ applied: number;
   const { rows } = await deps.pool.query<{ booking_id: string; id: string; balance_due: number | null }>(
     `SELECT s.booking_id, s.id, (s.outcome->>'balanceDue')::bigint AS balance_due
        FROM settlements s JOIN bookings b ON b.id = s.booking_id
-      WHERE s.status IN ('COMPLETED', 'COMPLETED_BALANCE_DUE') AND b.settlement_status = 'OPEN'`,
+      WHERE s.status IN ('COMPLETED', 'COMPLETED_BALANCE_DUE') AND b.settlement_status = 'OPEN'
+        -- Only bookings in phase 'returned' (see lifecycle.ts), so a stuck one is not retried and logged every hour.
+        AND EXISTS (SELECT 1 FROM booking_activities a WHERE a.booking_id = b.id AND a.type = 'return_confirmed')
+        AND NOT EXISTS (SELECT 1 FROM booking_activities a WHERE a.booking_id = b.id AND a.type IN ('settle', 'decline', 'cancel'))
+      ORDER BY s.closed_at
+      LIMIT $1`,
+    [CATCH_UP_BATCH],
   );
   let applied = 0;
   let errors = 0;
