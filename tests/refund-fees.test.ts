@@ -85,4 +85,31 @@ describe('platform fee returned on refunds (BE-4)', () => {
     expect(await providerFeeKept(intentId)).toBe(0);
     expect(await ledgerFeeKept(bookingId)).toBe(0);
   });
+
+  it('any sequence of refunds, dashboard refunds and failures keeps the ledger equal to the provider after every step', async () => {
+    let seed = 4; // mulberry32, seeded so a failure can be replayed
+    const rand = (n: number) => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return Math.floor((((t ^ (t >>> 14)) >>> 0) / 2 ** 32) * n);
+    };
+    for (let round = 0; round < 8; round++) {
+      const price = 1_000 + rand(20_000);
+      const { bookingId, chargeId, intentId } = await paidBooking(price);
+      const live: string[] = [];
+      for (let step = 0; step < 8; step++) {
+        const left = (await getPaymentSummary(deps, lender, { bookingId })).netPaid;
+        if (live.length > 0 && rand(4) === 0) {
+          await deps.provider.failRefund(live.splice(rand(live.length), 1)[0]!);
+        } else if (left > 0) {
+          const amount = rand(3) === 0 ? left : 1 + rand(left);
+          if (rand(3) === 0) live.push((await deps.provider.dashboardRefund(intentId, amount)).id);
+          else live.push((await refund(bookingId, chargeId, amount)).refundId);
+        }
+        await deliverWebhooks(deps);
+        expect(await ledgerFeeKept(bookingId), `price ${price}, step ${step}`).toBe(await providerFeeKept(intentId));
+      }
+    }
+  });
 });
