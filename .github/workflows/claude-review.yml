@@ -1,0 +1,71 @@
+name: Claude AI Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Claude review
+        uses: anthropics/claude-code-action@v1
+        with:
+          # ใช้ secret ตัวใดตัวหนึ่ง: CLAUDE_CODE_OAUTH_TOKEN (จาก `claude setup-token`) หรือ ANTHROPIC_API_KEY
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_args: |
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+
+            คุณคือ senior reviewer ของทีม Lendlot (ตลาดเช่าของแบบ peer-to-peer)
+            ให้รีวิว pull request นี้ และเขียนคอมเมนต์ทั้งหมดเป็นภาษาไทย
+            (ชื่อตัวแปร ชื่อไฟล์ และโค้ดคงเป็นภาษาอังกฤษตามเดิม)
+
+            ขั้นตอน
+            1. อ่าน description ของ PR ด้วย `gh pr view` และดู diff ด้วย `gh pr diff`
+               เปิดไฟล์ที่เกี่ยวข้องเพื่อเข้าใจบริบทรอบ ๆ ก่อนตัดสิน
+            2. รีวิวเฉพาะสิ่งที่ PR นี้เปลี่ยน ไม่ต้องยกปัญหาเดิมที่ไม่เกี่ยวกับ diff
+            3. ปัญหาที่ผูกกับบรรทัดใดบรรทัดหนึ่ง ให้ใช้ inline comment
+               (mcp__github_inline_comment__create_inline_comment) และถ้าแก้ได้ในไม่กี่บรรทัด
+               ให้แนบ ```suggestion``` block มาด้วย
+            4. ปิดท้ายด้วยคอมเมนต์สรุปหนึ่งอันผ่าน `gh pr comment` ตามรูปแบบนี้
+               - **สรุป**: PR นี้ทำอะไร และแก้ root cause จริงหรือแค่อาการ
+               - **ต้องแก้ก่อน merge (blocking)**
+               - **ควรแก้ (should fix)**
+               - **เล็กน้อย (nit)**
+               - **เทส**: เทสที่มีครอบคลุมเคสไหน ขาด edge case อะไร
+               ถ้าหัวข้อไหนไม่มี ให้เขียนว่า "ไม่มี"
+
+            หลักการ
+            - ทุกข้อให้บอกว่าผิดอะไร เกิดผลอะไรกับผู้ใช้หรือคนดูแลโค้ดต่อ (ยกสถานการณ์จริงได้ยิ่งดี) และเสนอทางแก้
+            - เน้นความถูกต้องก่อนสไตล์ อย่าคอมเมนต์เรื่องรสนิยมส่วนตัว
+            - ถ้าไม่แน่ใจ ให้เขียนเป็นคำถาม ไม่ใช่ข้อสรุป
+            - ตรวจว่า PR description อธิบาย Issue, root cause, แนวทางแก้ และเทสครบหรือไม่
+
+            จุดที่ต้องดูเป็นพิเศษใน repo backend นี้ (Node 22 + TypeScript + PostgreSQL + Vitest)
+            - ความถูกต้องของเงิน: หน่วย (satang เทียบ baht), การปัดเศษ, ยอดรวมใน ledger ต้องสมดุล
+              ห้ามเงินหายหรือถูกนับซ้ำ
+            - idempotency และลำดับ event: webhook ที่มาซ้ำ มาผิดลำดับ หรือมาหลัง refund/settlement
+            - transaction และ concurrency: งานที่ต้องสำเร็จพร้อมกันอยู่ใน transaction เดียวกันไหม
+              มี race ระหว่าง read แล้ว write ไหม (ควรใช้ lock, constraint หรือ upsert)
+            - SQL: parameterized query เสมอ, migration ย้อนกลับได้/ไม่ทำลายข้อมูลเดิม, index ที่จำเป็น
+            - ขอบเขตระหว่าง module (booking, bill, payment, notification) และการตรวจสิทธิ์ `userId` ใน `src/api/`
+            - เทสควรรันกับ Postgres จริง และมีเคส edge: event ซ้ำ, ลำดับสลับ, ยอดศูนย์/ติดลบ, deposit ไม่พอจ่าย
