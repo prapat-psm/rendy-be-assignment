@@ -5,7 +5,7 @@ import { badRequest, conflict, forbidden, notFound } from '../../shared/errors';
 import { newId } from '../../shared/ids';
 import { insertEntry } from '../bill/repository';
 import { findListing } from '../listing/repository';
-import { ACTIVITY_RULES, availableActions, bookingPhase, fitsPhase } from './lifecycle';
+import { ACTIVITY_RULES, ENDED_PHASES, availableActions, bookingPhase, fitsPhase } from './lifecycle';
 import * as repo from './repository';
 import { ACTIVITY_TYPES, type ActivityType, type ActorRole, type Booking, type BookingActivity, type BookingPhase } from './types';
 
@@ -77,12 +77,15 @@ export async function logActivity(deps: Deps, ctx: Ctx, input: { bookingId: stri
 
   const rule = ACTIVITY_RULES[type];
   if (!rule.actors.includes(role)) forbidden(`A ${role.toLowerCase()} cannot ${type} a booking`);
+  const phase = bookingPhase((await repo.listActivities(deps.pool, booking.id)).map((a) => a.type));
+  if (!fitsPhase(rule, phase)) {
+    if (ENDED_PHASES.includes(phase)) conflict(`This booking has already ended (${phase})`);
+    conflict(`This booking is ${phase.replace('_', ' ')} now; you cannot ${type.replace('_', ' ')} it`);
+  }
   if (type === 'cancel' && role === 'RENTER') {
     // Once the rent is paid only the lender may cancel (they refund the renter).
     if ((await repo.paidAmount(deps.pool, booking.id)) > 0) forbidden('This booking is paid; ask the lender to cancel it');
   }
-  const phase = bookingPhase((await repo.listActivities(deps.pool, booking.id)).map((a) => a.type));
-  if (!fitsPhase(rule, phase)) conflict(`This booking is ${phase.replace('_', ' ')} now; you cannot ${type.replace('_', ' ')} it`);
 
   return withTransaction(deps.pool, async (tx) => {
     const at = deps.clock.now();
