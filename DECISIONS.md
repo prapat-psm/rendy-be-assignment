@@ -32,12 +32,41 @@ Fill in one section per ticket. Short is fine; specific is better. Point at file
 
 ## BE-5: A damage charge added during settlement is never collected
 
-- **Design chosen:**
+**Cause.** Two modules decide "is the bill still open?" from two different facts. Payment reads `charges_total` when it prices the settlement (`settleBooking`); the bill refuses entries only once `bookings.settlement_status = 'SETTLED'`, which booking sets when `payment.booking.settled` reaches it over the bus. Between the two, `addBillEntry` passes its check (read outside any transaction or lock) and commits an entry that no settlement accounts for, and nothing ever looks at it again (the hourly reconcile only looked at the ledger, not the bill).
+
+- **Design chosen: close the bill synchronously, in the same transaction that prices it, and let it go down but not up afterwards.**
+  1. *A fence owned by the bill.* New table `bill_closures` (`migrations/006_bill_closures.sql`, backfilled for existing settlements). `closeBill` (`src/modules/bill/repository.ts`) takes the booking row `FOR UPDATE` (the lock booking already uses to change a booking, see BE-2), writes the closure and reads `charges_total` after the lock. `settleBooking` calls it inside its money lock and prices the plan from what it returns.
+  2. *Every bill change goes through the same lock.* `addBillEntry` now does its checks inside its transaction, after `lockBill` (same row, `FOR UPDATE`). If the bill is closed, anything that raises it gets `CONFLICT` and the bill is unchanged. Because both sides serialise on one row, an entry is either committed before the closure (and is in the price, READ COMMITTED takes a fresh snapshot after the lock) or sees the closure. There is no third case, and it no longer depends on the bus at all. Phase is also read under the lock now.
+  3. *Down is allowed and refunded automatically.* After closure the lender can still add a negative `ADJUSTMENT` (the existing `refundRenter` doc already says "after settlement the lender lowers the bill instead"). Payment squares up from state, not from the event: `squareUp` reads the bill and the ledger under the money lock, refunds what was paid beyond the bill (or shrinks the balance due), and records `chargesTotal` in the outcome. It runs (a) at the end of every settlement, which catches a correction made while the provider calls were running, (b) on `bill.entry_added` via the new consumer `payment.square-up-on-bill-change`, and (c) from the hourly `reconcileSettledBookings`, which now also picks settlements whose `outcome.chargesTotal` (or `plan.chargesTotal` for older rows) differs from the bill.
 - **Alternatives considered, and why not:**
-- **Trade-offs of the chosen design:** (what it costs: latency, user experience, complexity, failure modes, operations)
+  - *Collect late entries instead of refusing them* (settle optimistically, let the hourly/bus reconcile turn any later entry into a balance due). No lock and no CONFLICT, but the deposit hold is usually already released, so a ฿200 charge becomes "please pay ฿200" on a card that is no longer held. That is the worst collection path and a support ticket. I kept this behaviour only as a backstop for data written before the fix.
+  - *Re-check the bill after executing and re-plan* (compare-and-swap on `last_entry_id`). Provider calls are not transactional: once a hold is released or captured you cannot "retry the plan". You would need a second capture that the provider does not allow.
+  - *Mark SETTLING on the booking first via the bus* (booking acks before payment prices). Puts a bus round-trip (at-least-once, no ordering, can be dropped) in front of every Settle tap, plus a new state that the hourly job has to unstick. Same guarantee as the fence with far more moving parts.
+  - *Serializable isolation / advisory lock shared by bill and payment.* Serializable would work but retries leak into every caller; the money advisory lock is held across provider calls (seconds), so making bill entries wait on it would block the lender's UI behind the provider. The row lock is held only for the closing transaction (milliseconds).
+  - *Let payment write `bookings.settlement_status` directly.* Smallest change, but makes payment the writer of booking's state and fights BE-6, which needs booking to own the "settled" transition and its activity and notification.
+- **Trade-offs of the chosen design:**
+  - *UX:* a lender who adds damage after tapping Settle gets `CONFLICT` ("The bill is closed... you can only lower it now") instead of having it collected. That is the honest answer: the money has already moved. The client reloads.
+  - *Coupling:* payment calls a bill function and the bill takes the booking row lock. Both already share the database and payment already read `bill_summary`; the closure is still the bill's own table.
+  - *Latency:* one extra short transaction per settlement and a row lock per bill entry. Two entries on one booking now take turns (also fixes the "bill below zero" check, which two concurrent negative adjustments could slip past).
+  - *A FAILED settlement keeps the bill closed.* Retrying Settle re-prices from the current bill, so lowering still works; raising does not. Reopening on failure needs care because steps may have partly run at the provider.
 - **How it behaves when a message is dropped or delivered twice:**
-- **Tests added:**
+  - The fence does not use the bus, so a dropped `payment.booking.settled` (or BE-6 not having run yet) cannot reopen the bill.
+  - A dropped `bill.entry_added`: the hourly job sees `bill_summary.charges_total` differ from the settlement's `outcome.chargesTotal` and squares up.
+  - Duplicates, including concurrent ones: `squareUp` works out the refund from the bill and the ledger, not from the event, under the per-booking money lock. The copy that loses the lock throws so the bus redelivers, and on redelivery finds nothing to do. Refunds go through `syncRefundsBeforeRefund`, so a refund that reached the provider but crashed before the ledger write is found and not repeated.
+- **How it was built:** test first, one cycle at a time (plan in `docs/superpowers/plans/2026-12-16-be5-settlement-never-loses-bill-entries.md`). Every `test(BE-5): ... (red)` commit was run and seen failing for the expected reason before the `fix(BE-5): ... (green)` commit after it.
+- **Tests added:** `tests/settlement-bill-race.test.ts`, 11 tests. 9 failed before the code that makes them pass. The other 2 (a raise after settlement is refused; three concurrent copies refund once) already passed when written and stay as guards:
+  - the production case: the lender adds ฿200 damage while payment is calling the provider → `CONFLICT`, bill unchanged, booking settled;
+  - the other order: an entry transaction holds the row when Settle is tapped → the settlement waits, prices ฿450 and captures ฿200;
+  - 20 randomized races of `settleBooking` vs `addBillEntry`: every entry is either refused or collected (`netPaid + balanceDue == bill`);
+  - after settlement: raises refused; lowering ฿100 refunds ฿100 via the bus; with a balance due, lowering shrinks the balance and refunds nothing;
+  - bus: the bill message dropped → the hourly job refunds; delivered three times concurrently → exactly one ฿100 refund; arriving while another money operation holds the booking → the handler throws, the bus redelivers, refunded without waiting for the hourly job;
+  - a bill lowered while the settlement is calling the provider → the settlement it returns has already refunded the difference;
+  - an entry lost before this fix (inserted straight into `bill_entries`) is turned into a balance due by the hourly job.
 - **What I would do next:**
+  - Run the hourly query once in production to list settlements whose bill no longer matches (the ฿200 case), and tell those renters and lenders before the job starts asking for money. Today `finish` notifies only on the first close, so a balance that appears later is silent.
+  - BE-3 interacts with this: the lowering tests use a full deposit capture, because with a partial capture `syncRefundsBeforeRefund` records the provider's refund object for the released part as a refund (the BE-3 bug) and the numbers go wrong. Re-run these tests with a partial capture once BE-3 lands.
+  - Alert on settlements stuck in `EXECUTING`/`FAILED` (their bill stays closed), and give the lender a "retry settle" path.
+  - Show the closed state in the app (disable "Add damage" once Settle is tapped) so the CONFLICT is rare.
 
 ## BE-6: Settled bookings never show as completed
 
