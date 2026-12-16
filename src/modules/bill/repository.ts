@@ -45,7 +45,7 @@ export async function closeBill(tx: PoolClient, input: { bookingId: string; sett
   await lockBill(tx, input.bookingId);
   const chargesTotal = (await chargesTotalOf(tx, input.bookingId)) ?? 0;
   await tx.query(
-    `INSERT INTO bill_closures (booking_id, settlement_id, charges_total, closed_at) VALUES ($1, $2, $3, $4) ON CONFLICT (booking_id) DO NOTHING`,
+    `INSERT INTO bill_closures (booking_id, settlement_id, priced_total, closed_at) VALUES ($1, $2, $3, $4) ON CONFLICT (booking_id) DO NOTHING`,
     [input.bookingId, input.settlementId, chargesTotal, input.at],
   );
   return { chargesTotal };
