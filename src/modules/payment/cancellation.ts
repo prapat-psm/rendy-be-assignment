@@ -3,7 +3,8 @@ import { withTransaction } from '../../infra/db/pool';
 import { logger } from '../../infra/logger';
 import type { BusMessage } from '../../infra/outbox/bus';
 import type { BookingEventPayload } from '../../shared/events';
-import { applyPaymentIntent, chargesOf } from './ledger.repository';
+import { syncPendingDeposits } from './deposit-sync';
+import { applyPaymentIntent } from './ledger.repository';
 
 const CONSUMER = 'payment.release-holds-on-cancel';
 
@@ -16,7 +17,7 @@ export async function releaseHoldsOnCancel(deps: Deps, message: BusMessage): Pro
   const seen = await deps.pool.query('SELECT 1 FROM processed_messages WHERE consumer = $1 AND message_id = $2', [CONSUMER, message.id]);
   if (seen.rowCount) return;
 
-  for (const charge of await chargesOf(deps.pool, bookingId)) {
+  for (const charge of await syncPendingDeposits(deps, bookingId)) {
     if (charge.purpose !== 'DEPOSIT' || charge.status !== 'requires_capture') continue;
     const pi = await deps.provider.cancelPaymentIntent({ intentId: charge.intentId });
     await withTransaction(deps.pool, (tx) => applyPaymentIntent(tx, pi, deps.clock.seconds()));

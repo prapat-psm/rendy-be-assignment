@@ -9,7 +9,8 @@ import type { Satang } from '../../shared/money';
 import { chargesTotalOf } from '../bill/repository';
 import { bookingWithPhase, type Ctx } from '../booking/service';
 import { platformFee } from './fees';
-import { applyPaymentIntent, applyRefund, chargesOf, lastLedgerId, loadBookingMoney } from './ledger.repository';
+import { syncPendingDeposits } from './deposit-sync';
+import { applyPaymentIntent, applyRefund, lastLedgerId, loadBookingMoney } from './ledger.repository';
 import { withMoneyLock } from './money-lock';
 import { syncRefundsBeforeRefund } from './refund-guard';
 import { planSettlement, type SettlementPlan, type SettlementStep } from './settlement-plan';
@@ -73,9 +74,10 @@ export async function settleBooking(deps: Deps, ctx: Ctx, input: { bookingId: st
     const existing = await findSettlement(deps.pool, booking.id);
     if (existing && isFinished(existing)) return existing;
 
+    // Refresh holds first: a hold this projection never saw as `requires_capture` would be left on the card.
+    const charges = await syncPendingDeposits(deps, booking.id);
     const chargesTotal = (await chargesTotalOf(deps.pool, booking.id)) ?? 0;
     const money = await loadBookingMoney(deps.pool, booking.id);
-    const charges = await chargesOf(deps.pool, booking.id);
     const holds = charges
       .filter((c) => c.purpose === 'DEPOSIT' && c.status === 'requires_capture')
       .map((c) => ({ intentId: c.intentId, amount: c.amount }));
