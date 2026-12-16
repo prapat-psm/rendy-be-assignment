@@ -91,8 +91,9 @@ describe('a bill entry added while the booking is being settled', () => {
         jitter().then(() => settleBooking(deps, lender, { bookingId })),
         jitter().then(() => code(chargeDamage(deps, bookingId, 20_000))),
       ]);
-      expect(['ok', 'CONFLICT']).toContain(added);
-      expect((await getBill(deps, lender, { bookingId })).byKind.DAMAGE).toBe(added === 'ok' ? 20_000 : 0);
+      const round = `round ${i}, booking ${bookingId}, add damage returned ${added}`;
+      expect(['ok', 'CONFLICT'], round).toContain(added);
+      expect((await getBill(deps, lender, { bookingId })).byKind.DAMAGE, round).toBe(added === 'ok' ? 20_000 : 0);
       await settleDown();
       await expectBillCollected(bookingId);
     }
