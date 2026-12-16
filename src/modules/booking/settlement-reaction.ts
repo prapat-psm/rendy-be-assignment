@@ -8,6 +8,8 @@ import type { Satang } from '../../shared/money';
 import { bookingPhase } from './lifecycle';
 import * as repo from './repository';
 
+export type SettleResult = 'applied' | 'duplicate' | 'ignored';
+
 function parse(payload: unknown): PaymentBookingSettledPayload | null {
   const p = payload as Partial<PaymentBookingSettledPayload> | null;
   if (!p || typeof p.bookingId !== 'string' || typeof p.settlementId !== 'string') return null;
@@ -18,8 +20,11 @@ function parse(payload: unknown): PaymentBookingSettledPayload | null {
 /**
  * Payment finished a settlement: the booking is settled. Locks the bill (bill entries are refused once SETTLED), logs
  * the SYSTEM `settle` activity and announces `booking.settled` for the dashboards and notifications.
+ *
+ * Safe under the bus's at-least-once delivery: copies at the same moment queue on the booking row lock, the state is
+ * decided under that lock, and the status, the activity and the outbox row commit together or not at all.
  */
-export async function onPaymentSettled(deps: Deps, message: BusMessage): Promise<'applied' | 'duplicate' | 'ignored'> {
+export async function onPaymentSettled(deps: Deps, message: BusMessage): Promise<SettleResult> {
   const event = parse(message.payload);
   if (!event) {
     logger.error('payment.booking.settled: unreadable payload', { messageId: message.id });
@@ -32,7 +37,7 @@ export async function onPaymentSettled(deps: Deps, message: BusMessage): Promise
 export async function applySettlement(
   deps: Deps,
   event: { bookingId: string; settlementId: string; balanceDue: Satang },
-): Promise<'applied' | 'duplicate' | 'ignored'> {
+): Promise<SettleResult> {
   const booking = await repo.findBooking(deps.pool, event.bookingId);
   if (!booking) {
     logger.error('payment.booking.settled: unknown booking', { bookingId: event.bookingId });
