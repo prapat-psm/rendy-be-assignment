@@ -204,3 +204,15 @@ describe('review follow-ups', () => {
     }
   });
 });
+
+describe('notify on other topics', () => {
+  it('a redelivered booking.accepted notifies the renter once', async () => {
+    const { bookingId } = await acceptedBooking(deps, { pricePerDay: 20_000 });
+    await runWorkers(deps);
+    deps.bus.redeliver((m) => m.topic === 'booking.accepted' && m.key === bookingId);
+    deps.bus.redeliver((m) => m.topic === 'booking.accepted' && m.key === bookingId);
+    await deps.bus.deliver(deps, { concurrency: 8 });
+    const { rows } = await deps.pool.query(`SELECT 1 FROM notifications WHERE booking_id = $1 AND kind = 'booking_accepted'`, [bookingId]);
+    expect(rows).toHaveLength(1);
+  });
+});
