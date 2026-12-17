@@ -41,12 +41,13 @@ export const ACTIVITY_RULES: Record<ActivityType, ActivityRule> = {
   note: { actors: ['RENTER', 'LENDER'], from: 'any', topic: null },
 };
 
-const fits = (rule: ActivityRule, phase: BookingPhase) => rule.from === 'any' || rule.from.includes(phase);
+/** Whether an activity may be logged on a booking in this phase. */
+export const fitsPhase = (rule: ActivityRule, phase: BookingPhase): boolean => rule.from === 'any' || rule.from.includes(phase);
 
 /** The buttons the app shows: what this role may log now. */
 export function availableActions(phase: BookingPhase, role: ActorRole): ActivityType[] {
   return (Object.keys(ACTIVITY_RULES) as ActivityType[]).filter((type) => {
     const rule = ACTIVITY_RULES[type];
-    return rule.actors.includes(role) && fits(rule, phase);
+    return rule.actors.includes(role) && fitsPhase(rule, phase);
   });
 }
