@@ -183,5 +183,18 @@ describe('deposits already stuck before the fix', () => {
     }
     expect(await depositLabel(bookingId)).toBe('Deposit held');
   });
+
+  it('a deposit with no webhook yet: the provider read does not stamp our clock either', async () => {
+    const { bookingId, intentId } = await stuckInProcessing();
+    await deps.pool.query(`UPDATE payment_charges SET status = 'requires_payment_method', status_at = NULL WHERE intent_id = $1`, [intentId]);
+    const createdAt = deps.provider.intents.get(intentId)!.created;
+    deps.provider.intents.get(intentId)!.status = 'processing';
+    deps.clock.tick(5_000); // our clock runs ahead of the provider's
+    await syncPendingDeposits(deps, bookingId);
+    expect(await depositLabel(bookingId)).toBe('Payment processing');
+    const pi = { ...deps.provider.intents.get(intentId)!, status: 'requires_capture' };
+    await handleProviderWebhook(deps, deps.provider.emitWebhook('payment_intent.amount_capturable_updated', pi, { created: createdAt + 2 }));
+    expect(await depositLabel(bookingId)).toBe('Deposit held');
+  });
 });
 
