@@ -1,3 +1,5 @@
+import { enqueue } from '../../infra/outbox/outbox';
+import { Topic } from '../../shared/events';
 import type { Deps } from '../../app/deps';
 import type { PoolClient, Queryable } from '../../infra/db/pool';
 import { logger } from '../../infra/logger';
@@ -126,6 +128,14 @@ export async function applyPaymentIntent(
   }
   const holdKnown = (await intentLedger(tx, pi.id)).some((e) => e.kind === 'HOLD_PLACED');
   const inserted = await recordFacts(tx, charge, factsFromIntent(pi, { holdKnown }), new Date(at * 1000));
+  if (charge.purpose === 'RENT' && inserted.some((fact) => fact.kind === 'PAYMENT')) {
+    // recordFacts still holds the booking lock. A committed cancel here won the race with payment.
+    const cancelled = await tx.query("SELECT 1 FROM booking_activities WHERE booking_id = $1 AND type = 'cancel' LIMIT 1", [charge.bookingId]);
+    if (cancelled.rowCount) {
+      await enqueue(tx, { topic: Topic.LateRentPayment, key: charge.bookingId,
+        payload: { bookingId: charge.bookingId, intentId: pi.id }, at: new Date(at * 1000) });
+    }
+  }
   return { bookingId: charge.bookingId, inserted };
 }
 

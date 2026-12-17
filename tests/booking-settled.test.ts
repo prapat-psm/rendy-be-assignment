@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { addBillEntry } from '../src/api/bill';
 import { getBooking } from '../src/api/bookings';
 import { settleBooking } from '../src/api/payments';
+import { makeDeps } from '../src/app/deps';
 import { drainOutbox } from '../src/app/workers';
 import { catchUpSettlements, onPaymentSettled } from '../src/modules/booking/settlement-reaction';
 import { logger } from '../src/infra/logger';
@@ -81,6 +82,38 @@ async function settleAndPublish() {
 }
 
 describe('payment.booking.settled delivered more than once', () => {
+  it.each(['bus', 'catch-up'])('suppresses pre-rollout notices via %s while still completing the booking', async (source) => {
+    const bookingId = await settleAndPublish();
+    deps.clock.tick(1000);
+    const rollout = { ...deps, config: { ...deps.config, settlementNotificationsFrom: deps.clock.now() } };
+    if (source === 'catch-up') await catchUpSettlements(rollout);
+    await runWorkers(rollout);
+    expect(await completion(bookingId)).toEqual({ ...completed(), notes: [] });
+
+    const current = await settleAndPublish();
+    await runWorkers(rollout);
+    expect(await completion(current)).toEqual(completed());
+  });
+
+  it('requires a fixed rollout cutoff in production', () => {
+    try {
+      vi.stubEnv('NODE_ENV', 'production');
+      vi.stubEnv('SETTLEMENT_NOTIFICATIONS_FROM', '');
+      expect(() => makeDeps({ pool: deps.pool })).toThrow('SETTLEMENT_NOTIFICATIONS_FROM');
+      vi.stubEnv('SETTLEMENT_NOTIFICATIONS_FROM', '2026-03-02T00:00:00Z');
+      expect(makeDeps({ pool: deps.pool }).config.settlementNotificationsFrom).toEqual(new Date('2026-03-02T00:00:00Z'));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('uses the current balance when a completion notice is delayed', async () => {
+    const bookingId = await settleAndPublish();
+    await deps.pool.query(`UPDATE settlements SET outcome = jsonb_set(outcome, '{balanceDue}', '5000') WHERE booking_id = $1`, [bookingId]);
+    await runWorkers(deps);
+    expect(await completion(bookingId)).toEqual(completed(' A balance of ฿50.00 is due.'));
+  });
+
   it('a later redelivery changes nothing', async () => {
     const bookingId = await settleAndPublish();
     await runWorkers(deps);

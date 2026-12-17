@@ -37,7 +37,7 @@ export async function onPaymentSettled(deps: Deps, message: BusMessage): Promise
 /** Marks a booking settled, once. Shared by the bus handler and the hourly catch-up. */
 export async function applySettlement(
   deps: Deps,
-  event: { bookingId: string; settlementId: string; balanceDue: Satang },
+  event: { bookingId: string; settlementId: string; balanceDue: Satang; occurredAt?: string },
 ): Promise<SettleResult> {
   const at = deps.clock.now();
   return withTransaction(deps.pool, async (tx) => {
@@ -60,7 +60,7 @@ export async function applySettlement(
     await enqueue(tx, {
       topic: Topic.BookingSettled,
       key: booking.id,
-      payload: { bookingId: booking.id, settlementId: event.settlementId, balanceDue: event.balanceDue, occurredAt: at.toISOString() },
+      payload: { bookingId: booking.id, settlementId: event.settlementId, balanceDue: event.balanceDue, occurredAt: event.occurredAt ?? at.toISOString() },
       at,
     });
     return 'applied';
@@ -81,8 +81,8 @@ const CATCH_UP_BATCH = 100;
  * applied through `applySettlement`, so it is safe alongside a late copy of the message.
  */
 export async function catchUpSettlements(deps: Deps): Promise<{ applied: number; errors: number }> {
-  const { rows } = await deps.pool.query<{ booking_id: string; id: string; balance_due: number | null }>(
-    `SELECT s.booking_id, s.id, (s.outcome->>'balanceDue')::bigint AS balance_due
+  const { rows } = await deps.pool.query<{ booking_id: string; id: string; closed_at: Date | null; balance_due: number | null }>(
+    `SELECT s.booking_id, s.id, s.closed_at, (s.outcome->>'balanceDue')::bigint AS balance_due
        FROM settlements s JOIN bookings b ON b.id = s.booking_id
       WHERE s.status IN ('COMPLETED', 'COMPLETED_BALANCE_DUE') AND b.settlement_status = 'OPEN'
         -- Only bookings in phase 'returned', so a stuck one does not hold the head of the batch every hour.
@@ -96,7 +96,13 @@ export async function catchUpSettlements(deps: Deps): Promise<{ applied: number;
   let errors = 0;
   for (const r of rows) {
     try {
-      const result = await applySettlement(deps, { bookingId: r.booking_id, settlementId: r.id, balanceDue: Number(r.balance_due ?? 0) });
+      if (r.balance_due === null) throw new Error('Missing settlement balance');
+      const result = await applySettlement(deps, {
+        bookingId: r.booking_id,
+        settlementId: r.id,
+        balanceDue: r.balance_due,
+        occurredAt: r.closed_at?.toISOString(),
+      });
       if (result === 'applied') applied += 1;
     } catch (err) {
       errors += 1;
