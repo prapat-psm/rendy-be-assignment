@@ -1,5 +1,6 @@
 import { claimUnpublished } from '../infra/outbox/outbox';
 import { logger } from '../infra/logger';
+import { refreshProcessingCharges } from '../modules/payment/deposit-sync';
 import { reconcileSettledBookings } from '../modules/payment/settlement.service';
 import type { Deps } from './deps';
 
@@ -27,7 +28,8 @@ export async function runWorkers(deps: Deps, opts: { maxRounds?: number } = {}):
 
 /** The hourly jobs. */
 export async function runScheduledJobs(deps: Deps): Promise<{ reconciled: number; errors: number }> {
+  const refreshErrors = await refreshProcessingCharges(deps);
   const result = await reconcileSettledBookings(deps);
   if (result.errors) logger.warn('scheduled reconcile had errors', result);
-  return { reconciled: result.checked, errors: result.errors };
+  return { reconciled: result.checked, errors: result.errors + refreshErrors };
 }

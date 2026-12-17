@@ -15,6 +15,7 @@ import {
   payRent,
   renter,
   runWorkers,
+  runScheduledJobs,
   type TestDeps,
 } from '../src/dev/scenario';
 
@@ -154,6 +155,39 @@ describe('deposits already stuck before the fix', () => {
     expect(await depositLabel(bookingId)).toBe('Payment processing');
     await syncPendingDeposits(deps, bookingId);
     expect(await depositLabel(bookingId)).toBe('Waiting for payment');
+  });
+
+  it('repairs a same-second decline on the hourly run without another webhook or settlement', async () => {
+    const { bookingId } = await acceptedBooking(deps, { pricePerDay: 20_000, deposit: 10_000 });
+    const { intentId } = await startPayment(deps, renter, { bookingId, purpose: 'DEPOSIT', requestId: randomUUID() });
+    const pi = await deps.provider.retrievePaymentIntent(intentId);
+    await handleProviderWebhook(deps, deps.provider.emitWebhook('payment_intent.processing', { ...pi, status: 'processing' }));
+    await handleProviderWebhook(deps, deps.provider.emitWebhook('payment_intent.payment_failed', pi));
+    await runScheduledJobs(deps);
+    expect(await depositLabel(bookingId)).toBe('Payment processing');
+    deps.clock.tick(300_000);
+    await runScheduledJobs(deps);
+    expect(await depositLabel(bookingId)).toBe('Waiting for payment');
+  });
+
+  it('continues past an unavailable intent and retries it on the next run', async () => {
+    const first = await stuckInProcessing();
+    const second = await stuckInProcessing();
+    deps.clock.tick(300_000);
+    const read = deps.provider.retrievePaymentIntent.bind(deps.provider);
+    const spy = vi.spyOn(deps.provider, 'retrievePaymentIntent').mockImplementation(async (id) => {
+      if (id === first.intentId) throw new Error('timeout');
+      return read(id);
+    });
+    try {
+      expect((await runScheduledJobs(deps)).errors).toBe(1);
+      expect(await depositLabel(first.bookingId)).toBe('Payment processing');
+      expect(await depositLabel(second.bookingId)).toBe('Deposit held');
+    } finally {
+      spy.mockRestore();
+    }
+    await runScheduledJobs(deps);
+    expect(await depositLabel(first.bookingId)).toBe('Deposit held');
   });
 
   it('a provider read does not stamp our clock as provider time, so a later webhook still applies', async () => {

@@ -46,3 +46,36 @@ export async function syncPendingDeposits(deps: Deps, bookingId: string): Promis
   }
   return chargesOf(deps.pool, bookingId);
 }
+
+/** A decline can share a timestamp with processing and lose the webhook tie-break.
+ * Recheck stale processing charges across all purposes before hourly ledger reconciliation.
+ */
+export async function refreshProcessingCharges(deps: Deps): Promise<number> {
+  const cutoff = deps.clock.seconds() - 5 * 60;
+  let cursor = '';
+  let errors = 0;
+  for (;;) {
+    const { rows } = await deps.pool.query<{ id: string; intent_id: string; status_at: number | null }>(
+      `SELECT id, intent_id, status_at FROM payment_charges
+        WHERE status = 'processing' AND id > $1
+          AND coalesce(status_at, extract(epoch FROM created_at)) <= $2
+        ORDER BY id LIMIT 100`,
+      [cursor, cutoff],
+    );
+    if (!rows.length) return errors;
+    for (const row of rows) {
+      cursor = row.id;
+      try {
+        const pi = await deps.provider.retrievePaymentIntent(row.intent_id);
+        if (pi.status === 'processing') continue;
+        const expected = { status: 'processing', statusAt: row.status_at };
+        await withTransaction(deps.pool, (tx) =>
+          applyPaymentIntent(tx, pi, row.status_at ?? pi.created, { source: 'provider_read', expected }),
+        );
+      } catch (error) {
+        errors++;
+        logger.error('scheduled payment refresh failed', { chargeId: row.id, error: String(error) });
+      }
+    }
+  }
+}
