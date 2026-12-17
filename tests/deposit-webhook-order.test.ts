@@ -196,5 +196,25 @@ describe('deposits already stuck before the fix', () => {
     await handleProviderWebhook(deps, deps.provider.emitWebhook('payment_intent.amount_capturable_updated', pi, { created: createdAt + 2 }));
     expect(await depositLabel(bookingId)).toBe('Deposit held');
   });
+
+  it('when a webhook lands during the read and the read is dropped, the provider is read again', async () => {
+    const { bookingId, intentId } = await stuckInProcessing();
+    const stuckAt = Number((await deps.pool.query('SELECT status_at FROM payment_charges WHERE intent_id = $1', [intentId])).rows[0].status_at);
+    const real = deps.provider.retrievePaymentIntent.bind(deps.provider);
+    // The provider says requires_capture; meanwhile a stale requires_action event of a later second lands.
+    const spy = vi.spyOn(deps.provider, 'retrievePaymentIntent').mockImplementationOnce(async (id) => {
+      const snapshot = await real(id);
+      const stale = { ...snapshot, status: 'requires_action' };
+      await handleProviderWebhook(deps, deps.provider.emitWebhook('payment_intent.requires_action', stale, { created: stuckAt + 1 }));
+      return snapshot;
+    });
+    try {
+      await syncPendingDeposits(deps, bookingId);
+      expect(spy).toHaveBeenCalledTimes(2);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await depositLabel(bookingId)).toBe('Deposit held');
+  });
 });
 
