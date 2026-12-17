@@ -69,3 +69,33 @@ jobs:
             - SQL: parameterized query เสมอ, migration ย้อนกลับได้/ไม่ทำลายข้อมูลเดิม, index ที่จำเป็น
             - ขอบเขตระหว่าง module (booking, bill, payment, notification) และการตรวจสิทธิ์ `userId` ใน `src/api/`
             - เทสควรรันกับ Postgres จริง และมีเคส edge: event ซ้ำ, ลำดับสลับ, ยอดศูนย์/ติดลบ, deposit ไม่พอจ่าย
+
+  codex-fallback:
+    name: Request Codex review if Claude fails
+    needs: review
+    if: ${{ !cancelled() && needs.review.result == 'failure' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Request review for the current PR revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          current=$(gh pr view "$PR_NUMBER" --json headRefOid,state --jq 'select(.state == "OPEN") | .headRefOid')
+          if [[ "$current" != "$HEAD_SHA" ]]; then
+            exit 0
+          fi
+          marker="<!-- codex-review-fallback:$HEAD_SHA -->"
+          comments=$(gh api --paginate "repos/$GH_REPO/issues/$PR_NUMBER/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
+          if grep -Fxq -- "$marker" <<< "$comments"; then
+            exit 0
+          fi
+          printf '@codex review\n\nClaude review ไม่สำเร็จสำหรับ commit %s กรุณารีวิวการเปลี่ยนแปลงเป็นภาษาไทย\n\n%s\n' \
+            "$HEAD_SHA" "$marker" | gh pr comment "$PR_NUMBER" --body-file -
