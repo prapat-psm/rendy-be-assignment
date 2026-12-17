@@ -61,6 +61,65 @@ describe('the ticket: ฿300 deducted from a ฿1,000 deposit', () => {
   });
 });
 
+describe('settlement identifies the remainder itself', () => {
+  it('records the remainder right after the capture, before any webhook arrives', async () => {
+    const { bookingId, deposit } = await deductedBooking();
+    const remainders = (await ledgerOf(deps.pool, bookingId)).filter((e) => e.kind === 'HOLD_REMAINDER_REFUND');
+    expect(remainders.map((e) => [e.intentId, e.amount])).toEqual([[deposit!.intentId, 70_000]]);
+    deps.clock.tick(71_000);
+    await deliverWebhooks(deps);
+    await expectDeducted(bookingId);
+  });
+
+  it('a settlement whose remainder lookup fails still completes; the webhook classifies it later', async () => {
+    const { bookingId } = await returnedBooking(deps, { pricePerDay: 20_000, shippingFee: 5_000, deposit: 100_000 });
+    await chargeDamage(deps, bookingId, 30_000);
+    const original = deps.provider.listRefunds.bind(deps.provider);
+    deps.provider.listRefunds = async () => {
+      throw new Error('provider timeout');
+    };
+    try {
+      const s = await settleBooking(deps, lender, { bookingId });
+      expect([s.status, s.outcome?.balanceDue]).toEqual(['COMPLETED', 0]);
+    } finally {
+      deps.provider.listRefunds = original;
+    }
+    deps.clock.tick(71_000);
+    await deliverWebhooks(deps);
+    await expectDeducted(bookingId);
+  });
+
+  it('when the webhook has to guess and a dashboard refund could look the same, ops is told', async () => {
+    // deposit 600, damage 300: captured == released, so a ฿300 dashboard refund would match the remainder rule
+    const { bookingId } = await returnedBooking(deps, { pricePerDay: 20_000, shippingFee: 5_000, deposit: 60_000 });
+    await chargeDamage(deps, bookingId, 30_000);
+    const original = deps.provider.listRefunds.bind(deps.provider);
+    deps.provider.listRefunds = async () => {
+      throw new Error('provider timeout');
+    };
+    try {
+      await settleBooking(deps, lender, { bookingId });
+    } finally {
+      deps.provider.listRefunds = original;
+    }
+    deps.clock.tick(71_000);
+    await deliverWebhooks(deps);
+    const summary = await getPaymentSummary(deps, renter, { bookingId });
+    expect([summary.netPaid, summary.balanceDue]).toEqual([55_000, 0]);
+    expect(await outsideRefunds(bookingId)).toEqual([30_000]);
+  });
+
+  it('when settlement identified it, the same ambiguous case raises no alert', async () => {
+    const { bookingId } = await returnedBooking(deps, { pricePerDay: 20_000, shippingFee: 5_000, deposit: 60_000 });
+    await chargeDamage(deps, bookingId, 30_000);
+    await settleBooking(deps, lender, { bookingId });
+    deps.clock.tick(71_000);
+    await deliverWebhooks(deps);
+    expect(await outsideRefunds(bookingId)).toEqual([]);
+    expect((await getPaymentSummary(deps, renter, { bookingId })).balanceDue).toBe(0);
+  });
+});
+
 describe('other refunds on a partly captured deposit', () => {
   it('the check before a refund of ours does not take the remainder for a refund the ledger is missing', async () => {
     const { bookingId, deposit } = await deductedBooking();
