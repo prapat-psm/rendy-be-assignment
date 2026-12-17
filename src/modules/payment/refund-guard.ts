@@ -1,8 +1,7 @@
 import type { Deps } from '../../app/deps';
 import { withTransaction } from '../../infra/db/pool';
 import type { BookingMoney } from './ledger';
-import { applyRefund, isRefundBooked, loadBookingMoney } from './ledger.repository';
-import { isOutsideRefund } from './refund-origin';
+import { applyRefund, isRefundBooked, loadBookingMoney, providerFeeReturned } from './ledger.repository';
 
 /** The provider has refunds on a PaymentIntent that the ledger cannot record (yet): do not refund on these numbers. */
 export class LedgerBehindProvider extends Error {
@@ -23,7 +22,7 @@ export async function syncRefundsBeforeRefund(deps: Deps, input: { bookingId: st
   const live = refunds.filter((r) => r.status === 'succeeded' || r.status === 'pending');
   for (const refund of live) {
     if (await isRefundBooked(deps.pool, refund.id)) continue;
-    const fee = isOutsideRefund(refund.metadata) ? await deps.provider.refundFeeReturned(refund.id) : undefined;
+    const fee = await providerFeeReturned(deps, refund);
     await withTransaction(deps.pool, (tx) => applyRefund(tx, deps, refund, refund.created, fee));
   }
   const money = await loadBookingMoney(deps.pool, input.bookingId);

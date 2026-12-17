@@ -6,7 +6,7 @@ import { assertSatang } from '../../shared/money';
 import { chargesTotalOf } from '../bill/repository';
 import { bookingWithPhase, type Ctx } from '../booking/service';
 import { platformFee } from './fees';
-import { applyRefund, chargesOf, findCharge, loadBookingMoney, type ChargePurpose } from './ledger.repository';
+import { applyRefund, chargesOf, findCharge, loadBookingMoney, providerFeeReturned, type ChargePurpose } from './ledger.repository';
 import { withMoneyLock } from './money-lock';
 import { LedgerBehindProvider, syncRefundsBeforeRefund } from './refund-guard';
 import { findSettlement, isFinished } from './settlement.service';
@@ -103,7 +103,8 @@ export async function refundRenter(deps: Deps, ctx: Ctx, input: { bookingId: str
       amount: input.amount,
       metadata: { lendlotRequestedBy: ctx.userId, lendlotRequestId: input.requestId },
     });
-    await withTransaction(deps.pool, (tx) => applyRefund(tx, deps, refund, refund.created));
+    const fee = await providerFeeReturned(deps, refund, { fallback: true });
+    await withTransaction(deps.pool, (tx) => applyRefund(tx, deps, refund, refund.created, fee));
     return { refundId: refund.id, amount: refund.amount };
   });
   if (!done) throw new AppError('CONFLICT', 'Another payment operation is running on this booking');

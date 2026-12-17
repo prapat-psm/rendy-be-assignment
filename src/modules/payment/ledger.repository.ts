@@ -162,8 +162,8 @@ export type RefundApplication =
   | { status: 'ignored' };
 
 /**
- * Records a Refund. `providerFee` is the platform fee the provider says it gave back, read before the transaction; it is
- * passed for refunds made outside the app, whose fee we did not choose.
+ * Records a Refund. `providerFee` is the platform fee the provider says it gave back with it, read before the transaction
+ * (`providerFeeReturned`). Without it the provider's rule is applied to the refunds the ledger already has.
  */
 export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, refund: Refund, at: number, providerFee?: Satang): Promise<RefundApplication> {
   if (!refund.paymentIntentId) return { status: 'ignored' };
@@ -174,10 +174,36 @@ export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, ref
   const taken = entries.filter((e) => e.kind === 'PAYMENT' || e.kind === 'HOLD_CAPTURED');
   const captured = taken.reduce((s, e) => s + e.amount, 0);
   const fee = taken.reduce((s, e) => s + e.platformFee, 0);
-  const refundKnown = entries.some((e) => e.kind === 'REFUND' && e.objectId === refund.id);
+  const recorded = entries.find((e) => e.kind === 'REFUND' && e.objectId === refund.id);
+  const refundKnown = recorded !== undefined;
   if (captured === 0 && !refundKnown) return { status: 'capture_pending' };
 
-  let facts = factsFromRefund(refund, { captured, fee }, { refundKnown });
+  // Refunds already live on the charge, this one excluded: recorded and not reversed.
+  const reversed = new Set(entries.filter((e) => e.kind === 'REFUND_REVERSED').map((e) => e.objectId));
+  const live = entries.filter((e) => e.kind === 'REFUND' && e.objectId !== refund.id && !reversed.has(e.objectId));
+  // Before BE-3, a released hold could also appear as a zero-fee REFUND. Exclude at most one
+  // such entry when a real refund of that size would necessarily have returned a positive fee.
+  const released = entries.find((e) => e.kind === 'HOLD_RELEASED')?.amount ?? 0;
+  const remainder = captured > 0 && fee * released >= captured
+    ? live.find((e) => e.amount === released && e.platformFee === 0)
+    : undefined;
+  const refundedSoFar = live.reduce((s, e) => s + e.amount, 0) - (remainder?.amount ?? 0);
+  const feeReturnedSoFar = live.reduce((s, e) => s + e.platformFee, 0);
+  if (feeReturnedSoFar > fee) {
+    // Cannot happen if every refund was recorded with the provider's figure; seen only with data recorded by an older rule.
+    logger.warn('ledger shows more platform fee returned than taken', { intentId: refund.paymentIntentId, refundId: refund.id, fee, feeReturnedSoFar });
+  }
+
+  let facts = factsFromRefund(refund, { captured, fee, refundedSoFar, feeReturnedSoFar }, { refundKnown, returnedFee: recorded?.platformFee });
+  if (providerFee !== undefined && !recorded && (providerFee < 0 || providerFee > fee - feeReturnedSoFar)) {
+    // The provider is the source of truth for money it moved, so its figure is still recorded; this flags it for ops.
+    logger.warn('provider reports a refund fee outside what is left to return', {
+      intentId: refund.paymentIntentId,
+      refundId: refund.id,
+      providerFee,
+      feeLeft: fee - feeReturnedSoFar,
+    });
+  }
   if (providerFee !== undefined) facts = facts.map((f) => (f.kind === 'REFUND' ? { ...f, platformFee: providerFee } : f));
   const inserted = await recordFacts(tx, charge, facts, new Date(at * 1000));
 
@@ -189,4 +215,27 @@ export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, ref
     logger.warn('refund made outside the app', { refundId: refund.id, bookingId: charge.bookingId, amount: refund.amount });
   }
   return { status: 'applied', bookingId: charge.bookingId, inserted };
+}
+
+/**
+ * The platform fee the provider says it returned with a refund, read before recording it: which refund emptied the charge
+ * depends on the order refunds reached the provider, which the ledger cannot always know. With `fallback` a failed read
+ * gives `undefined` (the ledger then applies the provider's rule) instead of throwing, for use right after our own
+ * refund, when the money has already moved and the refund must be recorded anyway.
+ */
+export async function providerFeeReturned(deps: Pick<Deps, 'provider'>, refund: Refund, opts: { fallback?: boolean } = {}): Promise<Satang | undefined> {
+  if (refund.status !== 'succeeded' && refund.status !== 'pending') return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('refund fee lookup timed out')), 5_000);
+    });
+    return await Promise.race([deps.provider.refundFeeReturned(refund.id), timeout]);
+  } catch (err) {
+    if (!opts.fallback) throw err;
+    logger.warn('could not read the fee returned with a refund; applying the provider rule', { refundId: refund.id, error: String(err) });
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
 }

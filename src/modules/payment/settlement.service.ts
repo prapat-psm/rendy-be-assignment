@@ -11,7 +11,7 @@ import type { Satang } from '../../shared/money';
 import { chargesTotalOf, closeLockedBill } from '../bill/repository';
 import { bookingWithPhase, lockBookingAndPhase, type Ctx } from '../booking/service';
 import { platformFee } from './fees';
-import { applyPaymentIntent, applyRefund, chargesOf, lastLedgerId, loadBookingMoney } from './ledger.repository';
+import { applyPaymentIntent, applyRefund, chargesOf, lastLedgerId, loadBookingMoney, providerFeeReturned } from './ledger.repository';
 import { withMoneyLock } from './money-lock';
 import { syncRefundsBeforeRefund } from './refund-guard';
 import { planSettlement, type SettlementPlan, type SettlementStep } from './settlement-plan';
@@ -141,7 +141,8 @@ async function executeStep(deps: Deps, settlementId: string, bookingId: string, 
       const amount = Math.min(step.amount, refundable);
       if (amount <= 0) return;
       const refund = await deps.provider.createRefund({ intentId: step.intentId, amount, metadata: { lendlotSettlementId: settlementId } });
-      await withTransaction(deps.pool, (tx) => applyRefund(tx, deps, refund, refund.created));
+      const fee = await providerFeeReturned(deps, refund, { fallback: true });
+      await withTransaction(deps.pool, (tx) => applyRefund(tx, deps, refund, refund.created, fee));
       return;
     }
   }

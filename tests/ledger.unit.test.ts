@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { bookingMoney, factsFromIntent, factsFromRefund, type LedgerFact } from '../src/modules/payment/ledger';
+import { bookingMoney, factsFromIntent, factsFromRefund, feeReturnedByRefund, type LedgerFact } from '../src/modules/payment/ledger';
 
 const hold = { id: 'pi_h', captureMethod: 'manual' as const, amount: 100_000, applicationFeeAmount: null };
 
@@ -37,6 +37,44 @@ describe('factsFromRefund', () => {
   it('reverses a known refund that failed', () => {
     const facts = factsFromRefund({ id: 're_1', paymentIntentId: 'pi_1', status: 'failed', amount: 5_000 }, { captured: 10_000, fee: 1_000 }, { refundKnown: true });
     expect(facts).toEqual([{ kind: 'REFUND_REVERSED', objectId: 're_1', intentId: 'pi_1', amount: 5_000, platformFee: 500 }]);
+  });
+});
+
+describe('factsFromRefund: the fee the provider returns (BE-4)', () => {
+  const refundOf = (id: string, amount: number) => ({ id, paymentIntentId: 'pi_1', status: 'succeeded', amount });
+  const charge = { captured: 10_001, fee: 1_000 };
+
+  it('a partial refund returns its proportional share, rounded down', () => {
+    const [fact] = factsFromRefund(refundOf('re_1', 3_333), charge, { refundKnown: false });
+    expect(fact?.platformFee).toBe(333);
+  });
+
+  it('the refund that fully refunds the charge returns whatever fee remains', () => {
+    const [fact] = factsFromRefund(refundOf('re_3', 3_335), { ...charge, refundedSoFar: 6_666, feeReturnedSoFar: 666 }, { refundKnown: false });
+    expect(fact?.platformFee).toBe(334);
+  });
+
+  it('a failed refund takes back exactly the fee it returned, whatever else is live on the charge now', () => {
+    // re_3 emptied the charge and returned 334; the refunds it was recorded after have since failed themselves.
+    const failed = { ...refundOf('re_3', 3_335), status: 'failed' };
+    const facts = factsFromRefund(failed, charge, { refundKnown: true, returnedFee: 334 });
+    expect(facts).toEqual([{ kind: 'REFUND_REVERSED', objectId: 're_3', intentId: 'pi_1', amount: 3_335, platformFee: 334 }]);
+  });
+});
+
+describe('feeReturnedByRefund edge cases', () => {
+  it('returns nothing when nothing was captured or the amount is zero', () => {
+    expect(feeReturnedByRefund({ captured: 0, fee: 0 }, 100)).toBe(0);
+    expect(feeReturnedByRefund({ captured: 10_000, fee: 1_000 }, 0)).toBe(0);
+  });
+
+  it('a single full refund, or one that goes past what is left, returns all the remaining fee', () => {
+    expect(feeReturnedByRefund({ captured: 10_000, fee: 1_000 }, 10_000)).toBe(1_000);
+    expect(feeReturnedByRefund({ captured: 10_000, fee: 1_000, refundedSoFar: 9_000, feeReturnedSoFar: 900 }, 5_000)).toBe(100);
+  });
+
+  it('never returns a negative fee, even when the ledger already shows too much returned (applyRefund warns)', () => {
+    expect(feeReturnedByRefund({ captured: 10_000, fee: 1_000, refundedSoFar: 5_000, feeReturnedSoFar: 1_001 }, 5_000)).toBe(0);
   });
 });
 
