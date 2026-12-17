@@ -18,3 +18,7 @@ SELECT s.booking_id, s.id, coalesce((s.plan->>'chargesTotal')::bigint, 0), s.cre
   FROM settlements s
  WHERE s.status IN ('COMPLETED', 'COMPLETED_BALANCE_DUE')
 ON CONFLICT (booking_id) DO NOTHING;
+
+-- When a settlement last entered EXECUTING (a retry after FAILED starts it again). The hourly job reports one that has
+-- been EXECUTING too long as stuck; created_at is the first attempt, so it cannot tell.
+ALTER TABLE settlements ADD COLUMN executing_since timestamptz;

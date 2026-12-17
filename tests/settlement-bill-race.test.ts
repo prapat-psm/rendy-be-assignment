@@ -336,7 +336,8 @@ describe('review follow-ups', () => {
     );
     await deps.pool.query('DELETE FROM bill_closures WHERE booking_id = ANY($1)', [[done, failed]]);
     const sql = readFileSync(new URL('../migrations/006_bill_closures.sql', import.meta.url), 'utf8');
-    await deps.pool.query(sql.slice(sql.indexOf('INSERT INTO bill_closures')));
+    const backfill = sql.slice(sql.indexOf('INSERT INTO bill_closures'));
+    await deps.pool.query(backfill.slice(0, backfill.indexOf(';') + 1));
 
     const { rows } = await deps.pool.query('SELECT booking_id FROM bill_closures WHERE booking_id = ANY($1)', [[done, failed]]);
     expect(rows.map((r) => r.booking_id)).toEqual([done]);
@@ -347,7 +348,7 @@ describe('review follow-ups', () => {
   it('the hourly job raises settlements stuck in EXECUTING or FAILED, whose renter may be owed a refund', async () => {
     const executing = await settledWithDamage();
     const failed = await settledWithDamage();
-    await deps.pool.query(`UPDATE settlements SET status = 'EXECUTING', created_at = $2 WHERE booking_id = $1`, [executing, deps.clock.now()]);
+    await deps.pool.query(`UPDATE settlements SET status = 'EXECUTING', executing_since = $2 WHERE booking_id = $1`, [executing, deps.clock.now()]);
     await deps.pool.query(`UPDATE settlements SET status = 'FAILED', created_at = $2 WHERE booking_id = $1`, [failed, deps.clock.now()]);
     await lower(executing, 10_000);
     await lower(failed, 10_000);

@@ -97,8 +97,8 @@ export async function settleBooking(deps: Deps, ctx: Ctx, input: { bookingId: st
         refundable: money.charges.map((c) => ({ intentId: c.intentId, refundable: c.refundable })),
       });
       await tx.query(
-        `INSERT INTO settlements (id, booking_id, status, plan, created_by, created_at) VALUES ($1, $2, 'EXECUTING', $3, $4, $5)
-         ON CONFLICT (booking_id) DO UPDATE SET status = 'EXECUTING', plan = EXCLUDED.plan, outcome = NULL`,
+        `INSERT INTO settlements (id, booking_id, status, plan, created_by, created_at, executing_since) VALUES ($1, $2, 'EXECUTING', $3, $4, $5, $5)
+         ON CONFLICT (booking_id) DO UPDATE SET status = 'EXECUTING', plan = EXCLUDED.plan, outcome = NULL, executing_since = EXCLUDED.executing_since`,
         [id, booking.id, JSON.stringify(planned), ctx.userId, deps.clock.now()],
       );
       return planned;
@@ -290,9 +290,9 @@ export const STUCK_AFTER_MS = 15 * 60_000;
  */
 export async function stuckSettlements(deps: Deps): Promise<{ bookingId: string; settlementId: string; status: SettlementStatus; since: Date }[]> {
   const { rows } = await deps.pool.query<{ booking_id: string; id: string; status: SettlementStatus; created_at: Date }>(
-    `SELECT booking_id, id, status, created_at FROM settlements
-      WHERE status = 'FAILED' OR (status = 'EXECUTING' AND created_at < $1)
-      ORDER BY created_at`,
+    `SELECT booking_id, id, status, coalesce(executing_since, created_at) AS created_at FROM settlements
+      WHERE status = 'FAILED' OR (status = 'EXECUTING' AND coalesce(executing_since, created_at) < $1)
+      ORDER BY 4`,
     [new Date(deps.clock.now().getTime() - STUCK_AFTER_MS)],
   );
   return rows.map((r) => ({ bookingId: r.booking_id, settlementId: r.id, status: r.status, since: r.created_at }));
