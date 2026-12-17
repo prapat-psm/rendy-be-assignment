@@ -181,13 +181,7 @@ export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, ref
   // Refunds already live on the charge, this one excluded: recorded and not reversed.
   const reversed = new Set(entries.filter((e) => e.kind === 'REFUND_REVERSED').map((e) => e.objectId));
   const live = entries.filter((e) => e.kind === 'REFUND' && e.objectId !== refund.id && !reversed.has(e.objectId));
-  // Before BE-3, a released hold could also appear as a zero-fee REFUND. Exclude at most one
-  // such entry when a real refund of that size would necessarily have returned a positive fee.
-  const released = entries.find((e) => e.kind === 'HOLD_RELEASED')?.amount ?? 0;
-  const remainder = captured > 0 && fee * released >= captured
-    ? live.find((e) => e.amount === released && e.platformFee === 0)
-    : undefined;
-  const refundedSoFar = live.reduce((s, e) => s + e.amount, 0) - (remainder?.amount ?? 0);
+  const refundedSoFar = live.reduce((s, e) => s + e.amount, 0);
   const feeReturnedSoFar = live.reduce((s, e) => s + e.platformFee, 0);
   if (feeReturnedSoFar > fee) {
     // Cannot happen if every refund was recorded with the provider's figure; seen only with data recorded by an older rule.

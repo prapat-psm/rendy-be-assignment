@@ -40,7 +40,7 @@ Worked test first: each behaviour below has a red commit (test watched failing f
   - `feeReturnedByRefund` implements the provider rule. `applyRefund` (`ledger.repository.ts`) passes it the refunds already live on the PaymentIntent (REFUND entries not reversed, this one excluded).
   - A reversal takes back the `platform_fee` stored on that refund's REFUND entry.
   - `providerFeeReturned` reads `provider.refundFeeReturned` for every refund we record (webhook, pre-refund sync, lender refund, settlement refund), before the transaction. The provider's figure wins; the rule is the fallback. In the webhook path a failed read throws, so the provider redelivers. Right after our own `createRefund` a failed read falls back to the rule: the money has moved and must be recorded.
-  - On legacy partial captures a zero-fee refund matching HOLD_RELEASED can distort the final-refund calculation. Exclude at most one matching entry when a genuine refund of that size must have returned a positive fee. Tiny refunds that round to zero still need BE-3 classification.
+  - Only live REFUND entries count toward fee exhaustion. BE-3 records released amounts separately. Existing misclassified rows need reconciliation. If fee lookup fails before a lender refund, return CONFLICT for retry before issuing money. A test verifies a single provider refund after retry.
   - No migration: the schema is unchanged.
   - If the ledger already shows more fee returned than taken on a charge (only possible with data recorded by the old rule), `applyRefund` logs a warning with the intent and refund ids instead of silently clamping the remainder to 0.
 - **Risks accepted (from review):**

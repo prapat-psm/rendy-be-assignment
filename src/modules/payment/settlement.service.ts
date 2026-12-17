@@ -109,7 +109,8 @@ export async function settleBooking(deps: Deps, ctx: Ctx, input: { bookingId: st
 
 async function classifyRelease(deps: Deps, pi: PaymentIntent, refund: Refund): Promise<'remainder' | 'real' | 'ambiguous'> {
   if (refund.amount > pi.amountReceived) return 'remainder';
-  const fee = await deps.provider.refundFeeReturned(refund.id);
+  const fee = await providerFeeReturned(deps, refund);
+  if (fee === undefined) return 'ambiguous';
   if (fee > 0) return 'real';
   return (pi.applicationFeeAmount ?? 0) * refund.amount >= pi.amountReceived ? 'remainder' : 'ambiguous';
 }
