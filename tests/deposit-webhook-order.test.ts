@@ -164,4 +164,24 @@ describe('deposits already stuck before the fix', () => {
     expect(deps.provider.intents.get(intentId)?.status).toBe('canceled');
     expect(await depositLabel(bookingId)).toBe('Cancelled');
   });
+
+  it('a webhook applied while we wait for the provider read is not overwritten by the older read', async () => {
+    const { bookingId, intentId } = await stuckInProcessing();
+    const stuckAt = Number((await deps.pool.query('SELECT status_at FROM payment_charges WHERE intent_id = $1', [intentId])).rows[0].status_at);
+    deps.provider.intents.get(intentId)!.status = 'processing';
+    const real = deps.provider.retrievePaymentIntent.bind(deps.provider);
+    const spy = vi.spyOn(deps.provider, 'retrievePaymentIntent').mockImplementationOnce(async (id) => {
+      const snapshot = await real(id); // the provider still says processing
+      const held = { ...snapshot, status: 'requires_capture' };
+      await handleProviderWebhook(deps, deps.provider.emitWebhook('payment_intent.amount_capturable_updated', held, { created: stuckAt }));
+      return snapshot;
+    });
+    try {
+      await syncPendingDeposits(deps, bookingId);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await depositLabel(bookingId)).toBe('Deposit held');
+  });
 });
+
