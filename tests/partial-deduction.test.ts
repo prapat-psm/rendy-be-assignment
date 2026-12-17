@@ -89,6 +89,36 @@ describe('settlement identifies the remainder itself', () => {
     await expectDeducted(bookingId);
   });
 
+  it('the fallback compares the refund creation time, not when its webhook arrives, so a webhook an hour late still works', async () => {
+    const { bookingId } = await returnedBooking(deps, { pricePerDay: 20_000, shippingFee: 5_000, deposit: 100_000 });
+    await chargeDamage(deps, bookingId, 30_000);
+    const original = deps.provider.listRefunds.bind(deps.provider);
+    deps.provider.listRefunds = async () => {
+      throw new Error('provider timeout');
+    };
+    try {
+      await settleBooking(deps, lender, { bookingId });
+    } finally {
+      deps.provider.listRefunds = original;
+    }
+    deps.clock.tick(3_600_000);
+    await deliverWebhooks(deps);
+    await expectDeducted(bookingId);
+  });
+
+  it('a deposit captured in full, or released in full, has no remainder', async () => {
+    const full = await returnedBooking(deps, { pricePerDay: 20_000, deposit: 30_000 });
+    await chargeDamage(deps, full.bookingId, 30_000);
+    await settleBooking(deps, lender, { bookingId: full.bookingId });
+    const none = await returnedBooking(deps, { pricePerDay: 20_000, deposit: 30_000 });
+    await settleBooking(deps, lender, { bookingId: none.bookingId });
+    await deliverWebhooks(deps);
+    for (const b of [full, none]) {
+      expect((await ledgerOf(deps.pool, b.bookingId)).map((e) => e.kind)).not.toContain('HOLD_REMAINDER_REFUND');
+      expect(await outsideRefunds(b.bookingId)).toEqual([]);
+    }
+  });
+
   it('when the webhook has to guess and a dashboard refund could look the same, ops is told', async () => {
     // deposit 600, damage 300: captured == released, so a ฿300 dashboard refund would match the remainder rule
     const { bookingId } = await returnedBooking(deps, { pricePerDay: 20_000, shippingFee: 5_000, deposit: 60_000 });

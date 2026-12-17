@@ -1,6 +1,7 @@
 -- BE-3: the provider's own Refund object for the uncaptured part of a partly captured hold is recorded as
 -- HOLD_REMAINDER_REFUND (known, but no money: HOLD_RELEASED already has it), not as REFUND.
 --
+-- 007, not 006: BE-5 adds 006_bill_closures.sql; the two touch different tables, so either order is fine.
 -- The old check is the inline CHECK from 004_payments.sql; its name is the one Postgres generated, so it is looked up
 -- rather than assumed. Dropping and adding a constraint takes an ACCESS EXCLUSIVE lock on ledger_entries until this
 -- migration commits: short, but webhooks writing the ledger wait for it. NOT VALID skips the full-table scan while that
@@ -12,7 +13,7 @@ DO $$
 DECLARE c text;
 BEGIN
   FOR c IN SELECT conname FROM pg_constraint
-            WHERE conrelid = 'ledger_entries'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%kind%'
+            WHERE conrelid = 'ledger_entries'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%kind%' AND pg_get_constraintdef(oid) LIKE '%HOLD_PLACED%'
   LOOP
     EXECUTE format('ALTER TABLE ledger_entries DROP CONSTRAINT %I', c);
   END LOOP;

@@ -121,7 +121,7 @@ async function executeStep(deps: Deps, settlementId: string, bookingId: string, 
           const refunds = await deps.provider.listRefunds(pi.id);
           await withTransaction(deps.pool, (tx) => recordHoldRemainderFromProvider(tx, pi, refunds, deps.clock.seconds()));
         } catch (err) {
-          logger.warn('could not record the hold remainder after capture; its webhook will', { intentId: pi.id, error: String(err) });
+          logger.error('could not record the hold remainder after capture; its webhook falls back to the amount-and-time rule', { intentId: pi.id, error: String(err) });
         }
       }
       return;
