@@ -39,17 +39,15 @@ export async function applySettlement(
   deps: Deps,
   event: { bookingId: string; settlementId: string; balanceDue: Satang },
 ): Promise<SettleResult> {
-  const booking = await repo.findBooking(deps.pool, event.bookingId);
-  if (!booking) {
-    logger.error('payment.booking.settled: unknown booking', { bookingId: event.bookingId });
-    return 'ignored';
-  }
-
   const at = deps.clock.now();
   return withTransaction(deps.pool, async (tx) => {
     // Copies of this message can arrive at the same moment: decide under the booking row lock, not before it.
-    const { rows } = await tx.query<{ settlement_status: string }>('SELECT settlement_status FROM bookings WHERE id = $1 FOR UPDATE', [booking.id]);
-    if (rows[0]?.settlement_status === 'SETTLED') return 'duplicate';
+    const booking = await repo.lockBooking(tx, event.bookingId);
+    if (!booking) {
+      logger.error('payment.booking.settled: unknown booking', { bookingId: event.bookingId });
+      return 'ignored';
+    }
+    if (booking.settlementStatus === 'SETTLED') return 'duplicate';
     const phase = bookingPhase((await repo.listActivities(tx, booking.id)).map((a) => a.type));
     if (phase !== 'returned') {
       // Payment only settles returned bookings, and it reads return_confirmed before it settles, so this is a bug
