@@ -37,7 +37,7 @@ export async function syncPendingDeposits(deps: Deps, bookingId: string): Promis
       // applies even if our clock runs ahead; the provider read wins the tie at that second.
       const at = charge.statusAt ?? pi.created;
       const expected = { status: charge.status, statusAt: charge.statusAt };
-      const applied = await withTransaction(deps.pool, (tx) => applyPaymentIntent(tx, pi, at, { source: 'provider_read', expected }));
+      const applied = await withTransaction(deps.pool, (tx) => applyPaymentIntent(tx, pi, at, { source: 'provider_read', expected, observedAt: deps.clock.now() }));
       if (!applied?.moved) break;
       if (attempt >= MAX_READS) throw new Error(`deposit ${charge.id} kept changing while it was read from the provider`);
       charge = await findCharge(deps.pool, charge.id);
@@ -70,7 +70,7 @@ export async function refreshProcessingCharges(deps: Deps): Promise<number> {
         if (pi.status === 'processing') continue;
         const expected = { status: 'processing', statusAt: row.status_at };
         await withTransaction(deps.pool, (tx) =>
-          applyPaymentIntent(tx, pi, row.status_at ?? pi.created, { source: 'provider_read', expected }),
+          applyPaymentIntent(tx, pi, row.status_at ?? pi.created, { source: 'provider_read', expected, observedAt: deps.clock.now() }),
         );
       } catch (error) {
         errors++;

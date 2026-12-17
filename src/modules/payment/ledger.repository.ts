@@ -119,6 +119,8 @@ export async function applyPaymentIntent(
   at: number,
   opts: {
     source?: 'webhook' | 'provider_read';
+    /** Observation time for facts discovered without a provider event timestamp. */
+    observedAt?: Date;
     /**
      * Compare-and-set for a provider read: the status the caller saw before the network call. If the locked row has
      * moved since (a webhook landed meanwhile), the read is older than the row and its status is not applied.
@@ -141,13 +143,14 @@ export async function applyPaymentIntent(
     logger.info('ignored same-second payment status regression', { chargeId: charge.id, from: charge.status, to: pi.status, at });
   }
   const holdKnown = (await intentLedger(tx, pi.id)).some((e) => e.kind === 'HOLD_PLACED');
-  const inserted = await recordFacts(tx, charge, factsFromIntent(pi, { holdKnown }), new Date(at * 1000));
+  const factAt = opts.observedAt ?? new Date(at * 1000);
+  const inserted = await recordFacts(tx, charge, factsFromIntent(pi, { holdKnown }), factAt);
   if (charge.purpose === 'RENT' && inserted.some((fact) => fact.kind === 'PAYMENT')) {
     // recordFacts still holds the booking lock. A committed cancel here won the race with payment.
     const cancelled = await tx.query("SELECT 1 FROM booking_activities WHERE booking_id = $1 AND type = 'cancel' LIMIT 1", [charge.bookingId]);
     if (cancelled.rowCount) {
       await enqueue(tx, { topic: Topic.LateRentPayment, key: charge.bookingId,
-        payload: { bookingId: charge.bookingId, intentId: pi.id }, at: new Date(at * 1000) });
+        payload: { bookingId: charge.bookingId, intentId: pi.id }, at: factAt });
     }
   }
   return { bookingId: charge.bookingId, inserted, moved };
