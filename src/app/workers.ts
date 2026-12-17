@@ -1,3 +1,4 @@
+import { refreshProcessingCharges } from '../modules/payment/deposit-sync';
 import { claimUnpublished } from '../infra/outbox/outbox';
 import { logger } from '../infra/logger';
 import { catchUpSettlements } from '../modules/booking/settlement-reaction';
@@ -35,6 +36,7 @@ export async function runScheduledJobs(deps: Deps): Promise<{
   legacyBillsToReview: Awaited<ReturnType<typeof legacyBillsToReview>>;
   stuckSettlements: Awaited<ReturnType<typeof stuckSettlements>>;
 }> {
+  const refreshErrors = await refreshProcessingCharges(deps);
   const result = await reconcileSettledBookings(deps);
   if (result.errors) logger.warn('scheduled reconcile had errors', result);
   const caughtUp = await catchUpSettlements(deps);
@@ -43,5 +45,5 @@ export async function runScheduledJobs(deps: Deps): Promise<{
   if (legacy.length) logger.warn('settled bookings with bill entries that were never collected; review before charging', { count: legacy.length });
   const stuck = await stuckSettlements(deps);
   if (stuck.length) logger.error('settlements stuck in EXECUTING or FAILED; the lender must settle again', { count: stuck.length });
-  return { reconciled: result.checked, skipped: result.skipped, settlementsCaughtUp: caughtUp.applied, errors: result.errors + caughtUp.errors, legacyBillsToReview: legacy, stuckSettlements: stuck };
+  return { reconciled: result.checked, skipped: result.skipped, settlementsCaughtUp: caughtUp.applied, errors: refreshErrors + result.errors + caughtUp.errors, legacyBillsToReview: legacy, stuckSettlements: stuck };
 }

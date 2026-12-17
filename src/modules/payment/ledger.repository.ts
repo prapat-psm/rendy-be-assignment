@@ -115,18 +115,32 @@ export async function applyPaymentIntent(
   tx: PoolClient,
   pi: PaymentIntent,
   at: number,
-): Promise<{ bookingId: string; inserted: LedgerFact[] } | null> {
+  opts: {
+    source?: 'webhook' | 'provider_read';
+    /**
+     * Compare-and-set for a provider read: the status the caller saw before the network call. If the locked row has
+     * moved since (a webhook landed meanwhile), the read is older than the row and its status is not applied.
+     */
+    expected?: { status: string; statusAt: number | null };
+  } = {},
+): Promise<{ bookingId: string; inserted: LedgerFact[]; moved?: boolean } | null> {
   const charge = await lockChargeByIntent(tx, pi.id);
   if (!charge) return null;
-  if (shouldApplyStatus({ currentStatus: charge.status, currentAt: charge.statusAt, incomingStatus: pi.status, incomingAt: at })) {
+  const moved = opts.expected !== undefined && (charge.status !== opts.expected.status || charge.statusAt !== opts.expected.statusAt);
+  if (moved) logger.info('provider read skipped: status changed while reading', { chargeId: charge.id, now: charge.status, read: pi.status });
+  if (!moved && shouldApplyStatus({ currentStatus: charge.status, currentAt: charge.statusAt, incomingStatus: pi.status, incomingAt: at, source: opts.source })) {
     if (statusRank(pi.status) < statusRank(charge.status)) {
-      logger.warn('payment status moved backwards', { chargeId: charge.id, from: charge.status, to: pi.status, at });
+      // A provider read moving the status back is expected (it corrects a stale projection); a webhook doing it is not.
+      const log = opts.source === 'provider_read' ? logger.info : logger.warn;
+      log('payment status moved backwards', { chargeId: charge.id, from: charge.status, to: pi.status, at, source: opts.source ?? 'webhook' });
     }
     await tx.query('UPDATE payment_charges SET status = $2, status_at = $3 WHERE id = $1', [charge.id, pi.status, at]);
+  } else if (!moved && opts.source !== 'provider_read' && charge.statusAt === at && statusRank(pi.status) < statusRank(charge.status)) {
+    logger.info('ignored same-second payment status regression', { chargeId: charge.id, from: charge.status, to: pi.status, at });
   }
   const holdKnown = (await intentLedger(tx, pi.id)).some((e) => e.kind === 'HOLD_PLACED');
   const inserted = await recordFacts(tx, charge, factsFromIntent(pi, { holdKnown }), new Date(at * 1000));
-  return { bookingId: charge.bookingId, inserted };
+  return { bookingId: charge.bookingId, inserted, moved };
 }
 
 export type RefundApplication =

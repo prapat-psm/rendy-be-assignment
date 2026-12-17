@@ -1,3 +1,4 @@
+import { syncPendingDeposits } from './deposit-sync';
 import type { Deps } from '../../app/deps';
 import type { BusMessage } from '../../infra/outbox/bus';
 import { withTransaction } from '../../infra/db/pool';
@@ -76,6 +77,7 @@ export async function settleBooking(deps: Deps, ctx: Ctx, input: { bookingId: st
     const existing = await findSettlement(deps.pool, booking.id);
     if (existing && isFinished(existing)) return existing;
 
+    await syncPendingDeposits(deps, booking.id);
     // Close the bill, read it, plan and record the settlement in one transaction under the booking row lock: no entry
     // can be added after the read, every entry committed before it is priced, and the bill is never closed without
     // the settlement that closed it. The provider is called only after this commits.
