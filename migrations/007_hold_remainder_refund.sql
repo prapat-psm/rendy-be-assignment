@@ -10,13 +10,18 @@
 -- Rollback: code without HOLD_REMAINDER_REFUND cannot read or write these rows. Roll back by deploying the old code only
 -- after re-adding the old check, and only while no HOLD_REMAINDER_REFUND row exists; otherwise roll forward.
 DO $$
-DECLARE c text;
+DECLARE target_name text;
 BEGIN
-  FOR c IN SELECT conname FROM pg_constraint
-            WHERE conrelid = 'ledger_entries'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%kind%' AND pg_get_constraintdef(oid) LIKE '%HOLD_PLACED%'
-  LOOP
-    EXECUTE format('ALTER TABLE ledger_entries DROP CONSTRAINT %I', c);
-  END LOOP;
+  SELECT conname INTO target_name FROM pg_constraint
+   WHERE conrelid = 'ledger_entries'::regclass AND contype = 'c'
+     AND conname = 'ledger_entries_kind_check' AND pg_get_constraintdef(oid) LIKE '%HOLD_PLACED%';
+  IF target_name IS NULL THEN
+    SELECT conname INTO STRICT target_name FROM pg_constraint
+     WHERE conrelid = 'ledger_entries'::regclass AND contype = 'c'
+       AND conkey = ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid = 'ledger_entries'::regclass AND attname = 'kind')]
+       AND pg_get_constraintdef(oid) LIKE '%HOLD_PLACED%';
+  END IF;
+  EXECUTE format('ALTER TABLE ledger_entries DROP CONSTRAINT %I', target_name);
 END $$;
 ALTER TABLE ledger_entries ADD CONSTRAINT ledger_entries_kind_check
   CHECK (kind IN ('PAYMENT', 'HOLD_PLACED', 'HOLD_CAPTURED', 'HOLD_RELEASED', 'REFUND', 'REFUND_REVERSED', 'HOLD_REMAINDER_REFUND')) NOT VALID;

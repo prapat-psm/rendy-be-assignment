@@ -199,20 +199,10 @@ async function recordOutsideRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, bo
  * Record it from the provider's list, so it never depends on the amount-and-time guess when its webhook arrives.
  * Only a live Refund with none of our metadata and exactly the released amount qualifies, and only if there is one.
  */
-export async function recordHoldRemainderFromProvider(tx: PoolClient, pi: PaymentIntent, refunds: readonly Refund[], at: number): Promise<LedgerFact[]> {
-  const rest = pi.amount - pi.amountReceived;
-  if (pi.captureMethod !== 'manual' || pi.status !== 'succeeded' || rest <= 0) return [];
-  const candidates = refunds.filter(
-    (r) => r.paymentIntentId === pi.id && r.amount === rest && isOutsideRefund(r.metadata) && (r.status === 'succeeded' || r.status === 'pending'),
-  );
-  if (candidates.length !== 1) {
-    logger.warn('unexpected hold remainder candidate count', { intentId: pi.id, count: candidates.length });
-    return [];
-  }
+export async function recordHoldRemainderFromProvider(tx: PoolClient, pi: PaymentIntent, remainder: Refund, at: number): Promise<LedgerFact[]> {
   const charge = await lockChargeByIntent(tx, pi.id);
   if (!charge) return [];
   const entries = await intentLedger(tx, pi.id);
-  const remainder = candidates[0]!;
   // One remainder per hold, and never re-label a refund already booked as money.
   if (entries.some((e) => e.kind === 'HOLD_REMAINDER_REFUND' && e.objectId !== remainder.id)) return [];
   if (entries.some((e) => e.kind === 'REFUND' && e.objectId === remainder.id)) return [];

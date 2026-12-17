@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getPaymentSummary, settleBooking } from '../src/api/payments';
 import { handleProviderWebhook } from '../src/api/webhooks';
 import { chargeDamage, createTestEnv, deliverWebhooks, lender, renter, returnedBooking, runScheduledJobs, runWorkers, type TestDeps } from '../src/dev/scenario';
@@ -156,6 +156,23 @@ describe('settlement identifies the remainder itself', () => {
     expect(entries.filter((e) => e.kind === 'HOLD_REMAINDER_REFUND')).toHaveLength(1);
     const money = await syncRefundsBeforeRefund(deps, { bookingId, intentId: deposit!.intentId });
     expect(money.charges.find((c) => c.intentId === deposit!.intentId)?.refundable).toBe(0);
+  });
+
+  it('retries an equal-sized release when both the capture and webhook fee lookups fail', async () => {
+    const { bookingId } = await returnedBooking(deps, { pricePerDay: 20_000, deposit: 60_000 });
+    await chargeDamage(deps, bookingId, 30_000);
+    const fee = vi.spyOn(deps.provider, 'refundFeeReturned').mockRejectedValue(new Error('timeout'));
+    try {
+      await settleBooking(deps, lender, { bookingId });
+      const event = deps.provider.takeEvents().find((e) => e.data.object.object === 'refund')!;
+      expect((await handleProviderWebhook(deps, event)).status).toBe(500);
+      expect((await ledgerOf(deps.pool, bookingId)).some((e) => e.kind === 'REFUND')).toBe(false);
+      fee.mockRestore();
+      expect((await handleProviderWebhook(deps, event)).status).toBe(200);
+      expect((await ledgerOf(deps.pool, bookingId)).filter((e) => e.kind === 'HOLD_REMAINDER_REFUND')).toHaveLength(1);
+    } finally {
+      fee.mockRestore();
+    }
   });
 
   it('when settlement identified it, the same ambiguous case raises no alert', async () => {
