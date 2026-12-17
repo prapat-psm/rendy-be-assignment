@@ -103,11 +103,17 @@ export async function settleBooking(deps: Deps, ctx: Ctx, input: { bookingId: st
       );
       return planned;
     });
+    const ledgerBefore = await lastLedgerId(deps.pool, booking.id);
     try {
       for (const step of plan.steps) await executeStep(deps, id, booking.id, step);
     } catch (err) {
       logger.error('settlement step failed', { settlementId: id, error: String(err) });
-      await deps.pool.query(`UPDATE settlements SET status = 'FAILED', outcome = $2 WHERE id = $1`, [id, JSON.stringify({ error: String(err) })]);
+      await withTransaction(deps.pool, async (tx) => {
+        await tx.query(`UPDATE settlements SET status = 'FAILED', outcome = $2 WHERE id = $1`, [id, JSON.stringify({ error: String(err) })]);
+        // No money moved (nothing new in the ledger): reopen the bill, as if Settle had not been tapped. Once something
+        // was captured, released or refunded the bill stays closed, and the lender's next Settle reprices it.
+        if ((await lastLedgerId(tx, booking.id)) === ledgerBefore) await tx.query('DELETE FROM bill_closures WHERE booking_id = $1', [booking.id]);
+      });
       throw err;
     }
     // The bill may have gone down while the steps ran: close on the bill as it is now.

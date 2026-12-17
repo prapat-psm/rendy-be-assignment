@@ -24,8 +24,10 @@ Two modules answer "is the bill still open?" from two different facts, updated a
 |---|---|---|---|
 | 1 | Entry added while payment is calling the provider → `CONFLICT`, bill unchanged. Entry transaction open when Settle is tapped → settlement waits and collects it. 20 randomized races: every entry refused or collected. | Entry accepted and never collected; settlement priced without the in-flight entry. | Migration 006, `lockBill`/`closeBill`, checks under the lock in `addBillEntry`, `settleBooking` prices from `closeBill`. |
 | 2 | After settlement: a raise gets `CONFLICT`; lowering ฿100 refunds ฿100 automatically (via the bus); with a balance due, lowering shrinks the balance and refunds nothing. | Lowering refused with `CONFLICT` ("bill is locked"). | Allow negative entries on a closed bill; `squareUp`; `onBillEntryAdded` consumer. |
-| 3 | `bill.entry_added` dropped → hourly job refunds. An entry lost before this fix → hourly job turns it into a balance due. | Hourly job never looks at the bill. | `outcome.chargesTotal`; hourly query also selects settlements whose bill total differs. |
+| 3 | `bill.entry_added` dropped → hourly job refunds. An entry lost before this fix → hourly job turns it into a balance due (later changed after review: reported in `legacyBillsToReview`, not charged). | Hourly job never looks at the bill. | `outcome.chargesTotal`; hourly query also selects settlements whose bill total differs. |
 | 4 | Same message delivered 3× concurrently → exactly one refund. | (Regression guard; see the cycle's commit for whether it was red.) | Busy money lock → handler throws so the bus redelivers. |
 | 5 | Bill lowered while the settlement is still calling the provider → the settlement it returns has already refunded. | Settlement closes on the bill it priced. | `settleBooking` ends with `squareUp` on the bill as it is now. |
 
 Verification before completion: `npm run typecheck` and `npm test`, full output read, numbers quoted in the PR.
+
+After the AI review on the PR, further red/green cycles were added in the same way (see the `test(BE-5): … (red)` / `fix(BE-5): … (green)` commits and section 7 of the PR description).
