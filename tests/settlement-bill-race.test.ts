@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { addBillEntry, getBill } from '../src/api/bill';
 import { getBooking } from '../src/api/bookings';
 import { getPaymentSummary, settleBooking } from '../src/api/payments';
@@ -37,6 +37,28 @@ async function expectBillCollected(bookingId: string): Promise<void> {
 }
 
 describe('a bill entry added while the booking is being settled', () => {
+  it('marks a failed final refund FAILED immediately and retries without refunding twice', async () => {
+    const { bookingId, rent } = await returnedBooking(deps, terms);
+    const release = deps.provider.hold('cancelPaymentIntent');
+    const refund = vi.spyOn(deps.provider, 'createRefund').mockRejectedValueOnce(new Error('refund unavailable'));
+    const settling = settleBooking(deps, lender, { bookingId });
+    try {
+      await release.arrived;
+      await lower(bookingId, 5_000);
+      release();
+      await expect(settling).rejects.toThrow('refund unavailable');
+    } finally {
+      release();
+      refund.mockRestore();
+    }
+    const { rows } = await deps.pool.query('SELECT status FROM settlements WHERE booking_id = $1', [bookingId]);
+    expect(rows).toEqual([{ status: 'FAILED' }]);
+    await settleBooking(deps, lender, { bookingId });
+    await settleDown();
+    expect((await deps.provider.listRefunds(rent.intentId)).map((r) => r.amount)).toEqual([5_000]);
+    await expectBillCollected(bookingId);
+  });
+
   it('is refused with CONFLICT when the settlement has already read the bill (the production case)', async () => {
     const { bookingId } = await returnedBooking(deps, terms);
     // The lender taps Settle, then adds ฿200 damage while payment is still talking to the provider.

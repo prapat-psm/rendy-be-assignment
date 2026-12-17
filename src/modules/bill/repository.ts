@@ -26,23 +26,16 @@ export async function chargesTotalOf(db: Queryable, bookingId: string): Promise<
   return rows[0] ? Number(rows[0].charges_total) : null;
 }
 
-/**
- * Takes the booking row FOR UPDATE for the rest of the transaction (the lock booking takes to change a booking) and
- * says whether the bill is closed. Every bill change and `closeBill` go through it, so they take turns and whichever
- * comes second sees the first.
- */
-export async function lockBill(tx: PoolClient, bookingId: string): Promise<{ closed: boolean }> {
-  await tx.query('SELECT 1 FROM bookings WHERE id = $1 FOR UPDATE', [bookingId]);
+export async function isBillClosed(tx: PoolClient, bookingId: string): Promise<boolean> {
   const { rows } = await tx.query('SELECT 1 FROM bill_closures WHERE booking_id = $1', [bookingId]);
-  return { closed: rows.length > 0 };
+  return rows.length > 0;
 }
 
 /**
  * Payment is about to price a settlement: no more charges on this bill. Closes it (once; a retried settlement finds it
  * closed) and returns charges_total read after the lock, so it includes every entry committed before the closure.
  */
-export async function closeBill(tx: PoolClient, input: { bookingId: string; settlementId: string; at: Date }): Promise<{ chargesTotal: Satang }> {
-  await lockBill(tx, input.bookingId);
+export async function closeLockedBill(tx: PoolClient, input: { bookingId: string; settlementId: string; at: Date }): Promise<{ chargesTotal: Satang }> {
   const chargesTotal = (await chargesTotalOf(tx, input.bookingId)) ?? 0;
   await tx.query(
     `INSERT INTO bill_closures (booking_id, settlement_id, priced_total, closed_at) VALUES ($1, $2, $3, $4) ON CONFLICT (booking_id) DO NOTHING`,

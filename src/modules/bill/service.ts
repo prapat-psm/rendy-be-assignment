@@ -4,11 +4,9 @@ import { enqueue } from '../../infra/outbox/outbox';
 import { badRequest, conflict, forbidden, notFound } from '../../shared/errors';
 import { Topic } from '../../shared/events';
 import { assertSatang } from '../../shared/money';
-import { bookingWithPhase, roleOf, type Ctx } from '../booking/service';
+import { bookingWithPhase, lockBookingAndPhase, roleOf, type Ctx } from '../booking/service';
 import { computeBill, LENDER_ENTRY_RULES } from './bill';
-import { bookingPhase } from '../booking/lifecycle';
-import { listActivities } from '../booking/repository';
-import { insertEntry, listEntries, lockBill } from './repository';
+import { insertEntry, listEntries, isBillClosed } from './repository';
 import type { Bill, BillEntry, BillEntryKind } from './types';
 
 /** Phases in which the lender can still charge for the rental (damage is found on return). */
@@ -35,13 +33,13 @@ export async function addBillEntry(
 
   return withTransaction(deps.pool, async (tx) => {
     // Decide under the booking row lock, on the bill as it is now. A settlement closes the bill under the same lock
-    // (closeBill), so this entry is either committed before payment reads charges_total, or sees the closure here.
-    if ((await lockBill(tx, booking.id)).closed) {
+    // (closeLockedBill), so this entry is either committed before payment reads charges_total, or sees the closure here.
+    const phase = await lockBookingAndPhase(tx, booking.id);
+    if (await isBillClosed(tx, booking.id)) {
       // Payment has priced (or is pricing) the settlement. A charge now would never be collected; a correction
       // downwards is refunded when payment squares the settlement up (payment.square-up-on-bill-change).
       if (input.amount > 0) conflict('The bill is closed: the booking is being settled or is settled (if the last Settle failed, settle again). You can only lower it now');
     } else {
-      const phase = bookingPhase((await listActivities(tx, booking.id)).map((a) => a.type));
       if (!BILLABLE_PHASES.includes(phase)) conflict(`The bill cannot change in phase ${phase}`);
     }
 

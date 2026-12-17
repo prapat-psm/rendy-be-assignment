@@ -7,10 +7,8 @@ import { conflict, forbidden, notFound } from '../../shared/errors';
 import { Topic } from '../../shared/events';
 import { newId } from '../../shared/ids';
 import type { Satang } from '../../shared/money';
-import { chargesTotalOf, closeBill } from '../bill/repository';
-import { bookingPhase } from '../booking/lifecycle';
-import { listActivities } from '../booking/repository';
-import { bookingWithPhase, type Ctx } from '../booking/service';
+import { chargesTotalOf, closeLockedBill } from '../bill/repository';
+import { bookingWithPhase, lockBookingAndPhase, type Ctx } from '../booking/service';
 import { platformFee } from './fees';
 import { applyPaymentIntent, applyRefund, chargesOf, lastLedgerId, loadBookingMoney } from './ledger.repository';
 import { withMoneyLock } from './money-lock';
@@ -83,9 +81,8 @@ export async function settleBooking(deps: Deps, ctx: Ctx, input: { bookingId: st
     // the settlement that closed it. The provider is called only after this commits.
     const id = existing?.id ?? newId('stl');
     const plan = await withTransaction(deps.pool, async (tx) => {
-      const { chargesTotal } = await closeBill(tx, { bookingId: booking.id, settlementId: id, at: deps.clock.now() });
-      // Checked again under the lock: the phase read above may be stale.
-      if (bookingPhase((await listActivities(tx, booking.id)).map((a) => a.type)) !== 'returned') conflict('Only a returned booking can be settled');
+      if ((await lockBookingAndPhase(tx, booking.id)) !== 'returned') conflict('Only a returned booking can be settled');
+      const { chargesTotal } = await closeLockedBill(tx, { bookingId: booking.id, settlementId: id, at: deps.clock.now() });
       const money = await loadBookingMoney(tx, booking.id);
       const holds = (await chargesOf(tx, booking.id))
         .filter((c) => c.purpose === 'DEPOSIT' && c.status === 'requires_capture')
@@ -105,6 +102,8 @@ export async function settleBooking(deps: Deps, ctx: Ctx, input: { bookingId: st
     });
     try {
       for (const step of plan.steps) await executeStep(deps, id, booking.id, step);
+      // Await here so a failed final refund follows the same retry path as a planned step.
+      return await squareUp(deps, id, booking.id);
     } catch (err) {
       // The bill stays closed: a provider call that failed or timed out may still have gone through, so this cannot
       // tell whether money moved. The lender's next Settle reprices from the bill as it is then (lowering it works,
@@ -113,8 +112,6 @@ export async function settleBooking(deps: Deps, ctx: Ctx, input: { bookingId: st
       await deps.pool.query(`UPDATE settlements SET status = 'FAILED', outcome = $2 WHERE id = $1`, [id, JSON.stringify({ error: String(err) })]);
       throw err;
     }
-    // The bill may have gone down while the steps ran: close on the bill as it is now.
-    return squareUp(deps, id, booking.id);
   });
   if (!result) return conflict('This booking is being settled right now');
   return result;
