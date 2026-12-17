@@ -7,6 +7,7 @@ import { Topic, type PaymentBookingSettledPayload } from '../../shared/events';
 import type { Satang } from '../../shared/money';
 import { bookingPhase } from './lifecycle';
 import * as repo from './repository';
+import { ACTIVITY_TYPES } from './types';
 
 export type SettleResult = 'applied' | 'duplicate' | 'ignored';
 
@@ -38,22 +39,20 @@ export async function applySettlement(
   deps: Deps,
   event: { bookingId: string; settlementId: string; balanceDue: Satang },
 ): Promise<SettleResult> {
-  const booking = await repo.findBooking(deps.pool, event.bookingId);
-  if (!booking) {
-    logger.error('payment.booking.settled: unknown booking', { bookingId: event.bookingId });
-    return 'ignored';
-  }
-
   const at = deps.clock.now();
   return withTransaction(deps.pool, async (tx) => {
     // Copies of this message can arrive at the same moment: decide under the booking row lock, not before it.
-    const { rows } = await tx.query<{ settlement_status: string }>('SELECT settlement_status FROM bookings WHERE id = $1 FOR UPDATE', [booking.id]);
-    if (rows[0]?.settlement_status === 'SETTLED') return 'duplicate';
+    const booking = await repo.lockBooking(tx, event.bookingId);
+    if (!booking) {
+      logger.error('payment.booking.settled: unknown booking', { bookingId: event.bookingId });
+      return 'ignored';
+    }
+    if (booking.settlementStatus === 'SETTLED') return 'duplicate';
     const phase = bookingPhase((await repo.listActivities(tx, booking.id)).map((a) => a.type));
     if (phase !== 'returned') {
-      // Payment only settles returned bookings, so this is a bug elsewhere: leave the booking alone and say so.
-      logger.error('payment.booking.settled: booking is not returned', { bookingId: booking.id, settlementId: event.settlementId, phase });
-      return 'ignored';
+      // Payment only settles returned bookings, and it reads return_confirmed before it settles, so this is a bug
+      // elsewhere. Throw rather than ack: the bus retries and then parks the message in dead letters, where it is seen.
+      throw new Error(`payment.booking.settled: booking ${booking.id} is not returned (phase ${phase}, settlement ${event.settlementId})`);
     }
     await repo.markSettled(tx, booking.id, event.settlementId, at);
     await repo.insertActivity(tx, { bookingId: booking.id, type: 'settle', actorId: 'payment', actorRole: 'SYSTEM', note: `settlement ${event.settlementId}`, at });
@@ -68,6 +67,12 @@ export async function applySettlement(
   });
 }
 
+/**
+ * Activities that move a booking out of 'returned', read from `bookingPhase` itself so the catch-up query cannot drift
+ * from the lifecycle when an activity type is added.
+ */
+const LEAVE_RETURNED: string[] = ACTIVITY_TYPES.filter((t) => bookingPhase(['return_confirmed', t]) !== 'returned');
+
 /** Settlements applied per hourly run, so a backlog is worked off over several runs instead of all at once. */
 const CATCH_UP_BATCH = 100;
 
@@ -80,12 +85,12 @@ export async function catchUpSettlements(deps: Deps): Promise<{ applied: number;
     `SELECT s.booking_id, s.id, (s.outcome->>'balanceDue')::bigint AS balance_due
        FROM settlements s JOIN bookings b ON b.id = s.booking_id
       WHERE s.status IN ('COMPLETED', 'COMPLETED_BALANCE_DUE') AND b.settlement_status = 'OPEN'
-        -- Only bookings in phase 'returned' (see lifecycle.ts), so a stuck one is not retried and logged every hour.
+        -- Only bookings in phase 'returned', so a stuck one does not hold the head of the batch every hour.
         AND EXISTS (SELECT 1 FROM booking_activities a WHERE a.booking_id = b.id AND a.type = 'return_confirmed')
-        AND NOT EXISTS (SELECT 1 FROM booking_activities a WHERE a.booking_id = b.id AND a.type IN ('settle', 'decline', 'cancel'))
+        AND NOT EXISTS (SELECT 1 FROM booking_activities a WHERE a.booking_id = b.id AND a.type = ANY($2))
       ORDER BY s.closed_at
       LIMIT $1`,
-    [CATCH_UP_BATCH],
+    [CATCH_UP_BATCH, LEAVE_RETURNED],
   );
   let applied = 0;
   let errors = 0;
