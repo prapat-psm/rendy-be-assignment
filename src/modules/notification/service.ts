@@ -28,6 +28,8 @@ async function compose(deps: Deps, message: BusMessage): Promise<Note[]> {
     }
     case Topic.BookingSettled: {
       const p = message.payload as BookingSettledPayload;
+      const cutoff = deps.config.settlementNotificationsFrom;
+      if (cutoff && Date.parse(p.occurredAt) < cutoff.getTime()) return [];
       const who = await participants(deps, p.bookingId);
       if (!who) return [];
       const extra = p.balanceDue > 0 ? ` A balance of ${formatTHB(p.balanceDue)} is due.` : '';

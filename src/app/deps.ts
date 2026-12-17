@@ -8,6 +8,8 @@ import { SUBSCRIPTIONS } from './subscriptions';
 export type Config = {
   /** Platform fee in basis points of every amount the renter pays or the lender captures. */
   platformFeeBps: number;
+  /** Suppress completion notices for settlements closed before this rollout instant. */
+  settlementNotificationsFrom?: Date;
 };
 
 export type Deps = {

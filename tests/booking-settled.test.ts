@@ -81,6 +81,19 @@ async function settleAndPublish() {
 }
 
 describe('payment.booking.settled delivered more than once', () => {
+  it.each(['bus', 'catch-up'])('suppresses pre-rollout notices via %s while still completing the booking', async (source) => {
+    const bookingId = await settleAndPublish();
+    deps.clock.tick(1000);
+    const rollout = { ...deps, config: { ...deps.config, settlementNotificationsFrom: deps.clock.now() } };
+    if (source === 'catch-up') await catchUpSettlements(rollout);
+    await runWorkers(rollout);
+    expect(await completion(bookingId)).toEqual({ ...completed(), notes: [] });
+
+    const current = await settleAndPublish();
+    await runWorkers(rollout);
+    expect(await completion(current)).toEqual(completed());
+  });
+
   it('a later redelivery changes nothing', async () => {
     const bookingId = await settleAndPublish();
     await runWorkers(deps);
