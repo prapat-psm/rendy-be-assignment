@@ -22,11 +22,16 @@ export type Deps = {
 
 export function makeDeps(input: { pool: Pool; clock?: Clock; config?: Partial<Config> }): Deps & { clock: Clock } {
   const clock = input.clock ?? new FakeClock();
+  const cutoff = process.env.SETTLEMENT_NOTIFICATIONS_FROM;
+  const settlementNotificationsFrom = input.config?.settlementNotificationsFrom ?? (cutoff ? new Date(cutoff) : undefined);
+  if (settlementNotificationsFrom ? !Number.isFinite(settlementNotificationsFrom.getTime()) : process.env.NODE_ENV === 'production') {
+    throw new Error('Set SETTLEMENT_NOTIFICATIONS_FROM to a valid rollout timestamp');
+  }
   return {
     pool: input.pool,
     clock,
     provider: new FakeProvider(clock),
     bus: new FakeBus<Deps>(SUBSCRIPTIONS),
-    config: { platformFeeBps: 1000, ...input.config },
+    config: { platformFeeBps: 1000, ...input.config, settlementNotificationsFrom },
   };
 }
