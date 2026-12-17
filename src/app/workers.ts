@@ -1,6 +1,7 @@
 import { claimUnpublished } from '../infra/outbox/outbox';
 import { logger } from '../infra/logger';
 import { catchUpSettlements } from '../modules/booking/settlement-reaction';
+import { sweepLateRentRefunds } from '../modules/payment/cancellation';
 import { reconcileSettledBookings } from '../modules/payment/settlement.service';
 import type { Deps } from './deps';
 
@@ -30,7 +31,8 @@ export async function runWorkers(deps: Deps, opts: { maxRounds?: number } = {}):
 export async function runScheduledJobs(deps: Deps): Promise<{ reconciled: number; settlementsCaughtUp: number; errors: number }> {
   const result = await reconcileSettledBookings(deps);
   if (result.errors) logger.warn('scheduled reconcile had errors', result);
+  const lateRent = await sweepLateRentRefunds(deps);
   const caughtUp = await catchUpSettlements(deps);
   if (caughtUp.errors) logger.warn('settlement catch-up had errors', caughtUp);
-  return { reconciled: result.checked, settlementsCaughtUp: caughtUp.applied, errors: result.errors + caughtUp.errors };
+  return { reconciled: result.checked, settlementsCaughtUp: caughtUp.applied, errors: lateRent.errors + result.errors + caughtUp.errors };
 }

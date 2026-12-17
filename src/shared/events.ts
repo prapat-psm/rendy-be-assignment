@@ -2,6 +2,7 @@ import type { Satang } from './money';
 
 /** Every topic on the bus, with its payload. A topic and its payload are a contract between modules. */
 export const Topic = {
+  LateRentPayment: 'payment.late_rent_on_cancelled_booking',
   BookingRequested: 'booking.requested',
   BookingAccepted: 'booking.accepted',
   BookingDeclined: 'booking.declined',
@@ -49,7 +50,11 @@ export type BookingSettledPayload = {
   occurredAt: string;
 };
 
-export type PayloadOf<T extends TopicName> = T extends typeof Topic.PaymentBookingSettled
+export type LateRentPaymentPayload = { bookingId: string; intentId: string };
+
+export type PayloadOf<T extends TopicName> = T extends typeof Topic.LateRentPayment
+  ? LateRentPaymentPayload
+  : T extends typeof Topic.PaymentBookingSettled
   ? PaymentBookingSettledPayload
   : T extends typeof Topic.BookingSettled
     ? BookingSettledPayload
