@@ -157,7 +157,13 @@ export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, ref
   // Refunds already live on the charge, this one excluded: recorded and not reversed.
   const reversed = new Set(entries.filter((e) => e.kind === 'REFUND_REVERSED').map((e) => e.objectId));
   const live = entries.filter((e) => e.kind === 'REFUND' && e.objectId !== refund.id && !reversed.has(e.objectId));
-  const refundedSoFar = live.reduce((s, e) => s + e.amount, 0);
+  // Before BE-3, a released hold could also appear as a zero-fee REFUND. Exclude at most one
+  // such entry when a real refund of that size would necessarily have returned a positive fee.
+  const released = entries.find((e) => e.kind === 'HOLD_RELEASED')?.amount ?? 0;
+  const remainder = captured > 0 && fee * released >= captured
+    ? live.find((e) => e.amount === released && e.platformFee === 0)
+    : undefined;
+  const refundedSoFar = live.reduce((s, e) => s + e.amount, 0) - (remainder?.amount ?? 0);
   const feeReturnedSoFar = live.reduce((s, e) => s + e.platformFee, 0);
   if (feeReturnedSoFar > fee) {
     // Cannot happen if every refund was recorded with the provider's figure; seen only with data recorded by an older rule.
@@ -195,11 +201,17 @@ export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, ref
  */
 export async function providerFeeReturned(deps: Pick<Deps, 'provider'>, refund: Refund, opts: { fallback?: boolean } = {}): Promise<Satang | undefined> {
   if (refund.status !== 'succeeded' && refund.status !== 'pending') return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await deps.provider.refundFeeReturned(refund.id);
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('refund fee lookup timed out')), 5_000);
+    });
+    return await Promise.race([deps.provider.refundFeeReturned(refund.id), timeout]);
   } catch (err) {
     if (!opts.fallback) throw err;
     logger.warn('could not read the fee returned with a refund; applying the provider rule', { refundId: refund.id, error: String(err) });
     return undefined;
+  } finally {
+    clearTimeout(timer);
   }
 }

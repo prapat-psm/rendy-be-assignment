@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { providerFeeReturned } from '../src/modules/payment/ledger.repository';
 import { logger } from '../src/infra/logger';
 import { getPaymentSummary, refundRenter } from '../src/api/payments';
 import { handleProviderWebhook } from '../src/api/webhooks';
-import { acceptedBooking, createTestEnv, deliverWebhooks, lender, payRent, type TestDeps } from '../src/dev/scenario';
+import { acceptedBooking, createTestEnv, deliverWebhooks, holdDeposit, lender, payRent, type TestDeps } from '../src/dev/scenario';
 
 let deps: TestDeps;
 let close: () => Promise<void>;
@@ -86,6 +87,38 @@ describe('platform fee returned on refunds (BE-4)', () => {
     await deliverWebhooks(deps);
     expect(await providerFeeKept(intentId)).toBe(0);
     expect(await ledgerFeeKept(bookingId)).toBe(0);
+  });
+
+  it('does not treat a released hold as a fee-bearing refund when the fee read fails', async () => {
+    const { bookingId } = await acceptedBooking(deps, { pricePerDay: 10_000, deposit: 10_000 });
+    const { chargeId, intentId } = await holdDeposit(deps, bookingId);
+    await deps.provider.capturePaymentIntent({ intentId, amountToCapture: 6_000, applicationFeeAmount: 600 });
+    await deliverWebhooks(deps);
+    const read = vi.spyOn(deps.provider, 'refundFeeReturned').mockRejectedValueOnce(new Error('timeout'));
+    try {
+      await refund(bookingId, chargeId, 2_000);
+      expect(read).toHaveBeenCalledOnce();
+    } finally {
+      read.mockRestore();
+    }
+    expect(await ledgerFeeKept(bookingId)).toBe(400);
+    expect(await providerFeeKept(intentId)).toBe(400);
+  });
+
+  it('bounds the wait for a stalled fee lookup after money has moved', async () => {
+    const { intentId } = await paidBooking(1000);
+    const item = await deps.provider.dashboardRefund(intentId, 100);
+    const release = deps.provider.hold('refundFeeReturned');
+    vi.useFakeTimers();
+    try {
+      const pending = providerFeeReturned(deps, item, { fallback: true });
+      await release.arrived;
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(await pending).toBeUndefined();
+    } finally {
+      release();
+      vi.useRealTimers();
+    }
   });
 
   it('any sequence of refunds, dashboard refunds and failures keeps the ledger equal to the provider after every step', async () => {
