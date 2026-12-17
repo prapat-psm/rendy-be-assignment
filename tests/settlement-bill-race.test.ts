@@ -343,4 +343,22 @@ describe('review follow-ups', () => {
     expect(await code(chargeDamage(deps, failed, 20_000))).toBe('ok');
     expect((await settleBooking(deps, lender, { bookingId: failed })).plan.chargesTotal).toBe(45_000);
   });
+
+  it('the hourly job raises settlements stuck in EXECUTING or FAILED, whose renter may be owed a refund', async () => {
+    const executing = await settledWithDamage();
+    const failed = await settledWithDamage();
+    await deps.pool.query(`UPDATE settlements SET status = 'EXECUTING', created_at = $2 WHERE booking_id = $1`, [executing, deps.clock.now()]);
+    await deps.pool.query(`UPDATE settlements SET status = 'FAILED', created_at = $2 WHERE booking_id = $1`, [failed, deps.clock.now()]);
+    await lower(executing, 10_000);
+    await lower(failed, 10_000);
+    await runWorkers(deps);
+
+    const early = (await runScheduledJobs(deps)).stuckSettlements.map((x) => x.bookingId);
+    expect(early).toContain(failed);
+    expect(early).not.toContain(executing); // may still be running
+    deps.clock.tick(16 * 60_000);
+    const later = (await runScheduledJobs(deps)).stuckSettlements;
+    expect(later).toContainEqual(expect.objectContaining({ bookingId: executing, status: 'EXECUTING' }));
+    expect(later).toContainEqual(expect.objectContaining({ bookingId: failed, status: 'FAILED' }));
+  });
 });
