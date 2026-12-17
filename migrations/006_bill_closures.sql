@@ -11,8 +11,10 @@ CREATE TABLE bill_closures (
   closed_at      timestamptz NOT NULL
 );
 
--- Settlements that already exist closed their bill when they started.
+-- Settlements that already finished closed their bill when they started. A FAILED or EXECUTING one is left open, as it
+-- was before this migration: the lender can still correct the bill, and the next Settle prices it and closes it.
 INSERT INTO bill_closures (booking_id, settlement_id, priced_total, closed_at)
 SELECT s.booking_id, s.id, coalesce((s.plan->>'chargesTotal')::bigint, 0), s.created_at
   FROM settlements s
+ WHERE s.status IN ('COMPLETED', 'COMPLETED_BALANCE_DUE')
 ON CONFLICT (booking_id) DO NOTHING;
