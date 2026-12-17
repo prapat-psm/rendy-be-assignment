@@ -115,11 +115,20 @@ export async function applyPaymentIntent(
   tx: PoolClient,
   pi: PaymentIntent,
   at: number,
-  opts: { source?: 'webhook' | 'provider_read' } = {},
+  opts: {
+    source?: 'webhook' | 'provider_read';
+    /**
+     * Compare-and-set for a provider read: the status the caller saw before the network call. If the locked row has
+     * moved since (a webhook landed meanwhile), the read is older than the row and its status is not applied.
+     */
+    expected?: { status: string; statusAt: number | null };
+  } = {},
 ): Promise<{ bookingId: string; inserted: LedgerFact[] } | null> {
   const charge = await lockChargeByIntent(tx, pi.id);
   if (!charge) return null;
-  if (shouldApplyStatus({ currentStatus: charge.status, currentAt: charge.statusAt, incomingStatus: pi.status, incomingAt: at, source: opts.source })) {
+  const moved = opts.expected !== undefined && (charge.status !== opts.expected.status || charge.statusAt !== opts.expected.statusAt);
+  if (moved) logger.info('provider read skipped: status changed while reading', { chargeId: charge.id, now: charge.status, read: pi.status });
+  if (!moved && shouldApplyStatus({ currentStatus: charge.status, currentAt: charge.statusAt, incomingStatus: pi.status, incomingAt: at, source: opts.source })) {
     if (statusRank(pi.status) < statusRank(charge.status)) {
       logger.warn('payment status moved backwards', { chargeId: charge.id, from: charge.status, to: pi.status, at });
     }
