@@ -162,10 +162,10 @@ describe('payment.booking.settled lost on the bus', () => {
 describe('payment.booking.settled that does not fit the booking', () => {
   const message = (payload: unknown) => ({ id: `m_${Math.random()}`, topic: 'payment.booking.settled', key: 'k', payload, publishedAt: new Date() });
 
-  it('does not settle a booking that is not returned', async () => {
+  it('refuses a booking that is not returned, so the message is not acked and ends up in dead letters', async () => {
     const { bookingId } = await acceptedBooking(deps, { pricePerDay: 20_000 });
-    const result = await onPaymentSettled(deps, message({ bookingId, settlementId: 'stl_x', owed: 0, balanceDue: 0, occurredAt: new Date().toISOString() }));
-    expect(result).toBe('ignored');
+    const handled = onPaymentSettled(deps, message({ bookingId, settlementId: 'stl_x', owed: 0, balanceDue: 0, occurredAt: new Date().toISOString() }));
+    await expect(handled).rejects.toThrow(/not returned/);
     const after = await completion(bookingId);
     expect([after.phase, after.status, after.settleActivities, after.announced]).toEqual(['accepted', 'OPEN', 0, 0]);
   });
