@@ -202,6 +202,18 @@ describe('F6 undefined in a Prisma where matches any row', () => {
     },
     { today: { unrelated: 'SUCCESS', credited: 2250 }, should: { unrelated: 'PENDING', credited: 0 } },
   );
+  bug(
+    'a charge.refunded without a payment_intent field, with an unrelated paid booking',
+    async () => {
+      seed(2500);
+      await post(piSucceeded('pi_1', 250000));
+      const evt = chargeEvent('charge.refunded', 'unused', { amount: 50000, amount_refunded: 50000 });
+      delete (evt.data.object as Record<string, unknown>).payment_intent;
+      await post(evt);
+      return refunds().map((r) => [r.metadata.lenderId, r.amount]);
+    },
+    { today: [[LENDER, 500]], should: [] },
+  );
 });
 
 describe('F7 a decline is treated as final', () => {
