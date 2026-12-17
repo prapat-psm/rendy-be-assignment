@@ -1,7 +1,7 @@
 import { claimUnpublished } from '../infra/outbox/outbox';
 import { logger } from '../infra/logger';
 import { catchUpSettlements } from '../modules/booking/settlement-reaction';
-import { legacyBillsToReview, reconcileSettledBookings } from '../modules/payment/settlement.service';
+import { legacyBillsToReview, reconcileSettledBookings, stuckSettlements } from '../modules/payment/settlement.service';
 import type { Deps } from './deps';
 
 /** Publishes every unpublished outbox row to the bus. Returns how many were published. */
@@ -33,6 +33,7 @@ export async function runScheduledJobs(deps: Deps): Promise<{
   settlementsCaughtUp: number;
   errors: number;
   legacyBillsToReview: Awaited<ReturnType<typeof legacyBillsToReview>>;
+  stuckSettlements: Awaited<ReturnType<typeof stuckSettlements>>;
 }> {
   const result = await reconcileSettledBookings(deps);
   if (result.errors) logger.warn('scheduled reconcile had errors', result);
@@ -40,5 +41,7 @@ export async function runScheduledJobs(deps: Deps): Promise<{
   if (caughtUp.errors) logger.warn('settlement catch-up had errors', caughtUp);
   const legacy = await legacyBillsToReview(deps.pool);
   if (legacy.length) logger.warn('settled bookings with bill entries that were never collected; review before charging', { count: legacy.length });
-  return { reconciled: result.checked, skipped: result.skipped, settlementsCaughtUp: caughtUp.applied, errors: result.errors + caughtUp.errors, legacyBillsToReview: legacy };
+  const stuck = await stuckSettlements(deps);
+  if (stuck.length) logger.error('settlements stuck in EXECUTING or FAILED; the lender must settle again', { count: stuck.length });
+  return { reconciled: result.checked, skipped: result.skipped, settlementsCaughtUp: caughtUp.applied, errors: result.errors + caughtUp.errors, legacyBillsToReview: legacy, stuckSettlements: stuck };
 }

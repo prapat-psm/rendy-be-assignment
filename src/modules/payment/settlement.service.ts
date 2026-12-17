@@ -275,3 +275,20 @@ export async function legacyBillsToReview(db: Deps['pool']): Promise<{ bookingId
   );
   return rows.map((r) => ({ bookingId: r.booking_id, pricedTotal: Number(r.priced), chargesTotal: Number(r.charges_total) }));
 }
+
+/** How long a settlement may stay EXECUTING before it is reported as stuck: far longer than its provider calls take. */
+export const STUCK_AFTER_MS = 15 * 60_000;
+
+/**
+ * Settlements that will not finish on their own: FAILED, or EXECUTING for longer than STUCK_AFTER_MS. Their bill stays
+ * closed, and a bill lowered meanwhile is not refunded until the lender settles again, so someone has to look.
+ */
+export async function stuckSettlements(deps: Deps): Promise<{ bookingId: string; settlementId: string; status: SettlementStatus; since: Date }[]> {
+  const { rows } = await deps.pool.query<{ booking_id: string; id: string; status: SettlementStatus; created_at: Date }>(
+    `SELECT booking_id, id, status, created_at FROM settlements
+      WHERE status = 'FAILED' OR (status = 'EXECUTING' AND created_at < $1)
+      ORDER BY created_at`,
+    [new Date(deps.clock.now().getTime() - STUCK_AFTER_MS)],
+  );
+  return rows.map((r) => ({ bookingId: r.booking_id, settlementId: r.id, status: r.status, since: r.created_at }));
+}
