@@ -165,6 +165,15 @@ export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, ref
   }
 
   let facts = factsFromRefund(refund, { captured, fee, refundedSoFar, feeReturnedSoFar }, { refundKnown, returnedFee: recorded?.platformFee });
+  if (providerFee !== undefined && !recorded && (providerFee < 0 || providerFee > fee - feeReturnedSoFar)) {
+    // The provider is the source of truth for money it moved, so its figure is still recorded; this flags it for ops.
+    logger.warn('provider reports a refund fee outside what is left to return', {
+      intentId: refund.paymentIntentId,
+      refundId: refund.id,
+      providerFee,
+      feeLeft: fee - feeReturnedSoFar,
+    });
+  }
   if (providerFee !== undefined) facts = facts.map((f) => (f.kind === 'REFUND' ? { ...f, platformFee: providerFee } : f));
   const inserted = await recordFacts(tx, charge, facts, new Date(at * 1000));
 

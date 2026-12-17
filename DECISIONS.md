@@ -48,6 +48,9 @@ Worked test first: each behaviour below has a red commit (test watched failing f
   - seeded random sequences of app refunds, dashboard refunds and failures, checked after every step (fails on the original code).
   - the same refund and failure webhooks delivered twice (under new event ids) change nothing;
   - a ledger that already shows more fee returned than taken logs a warning.
+  - a refund whose first webhook arrives after it already failed at the provider nets to zero fee returned (REFUND records the provider figure, the reversal takes back the same figure);
+  - a provider fee outside `0..fee left` is still recorded (the provider moved that money) but logged for ops;
+  - unit tests of `feeReturnedByRefund` edge cases (nothing captured, zero amount, overshoot, inconsistent ledger).
   - The fake provider implements the provider's documented rule; the tests prove we agree with that rule, not with the real provider's rounding in every case.
   - Unit tests for the rule and the reversal in `tests/ledger.unit.test.ts`.
 - **What I would do next:** backfill bookings already recorded: compare per charge `sum(REFUND.platform_fee) - sum(REFUND_REVERSED.platform_fee)` with the provider and append a correcting fact (append-only ledger, so a new kind such as `FEE_ADJUSTMENT`, which needs a migration extending the CHECK). With BE-3: the provider's own refund for the uncaptured part of a hold returns 0 fee, which the provider read now records; once BE-3 stops recording those as REFUND they also stop counting as live refunds in the rule.

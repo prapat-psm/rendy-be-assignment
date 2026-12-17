@@ -76,6 +76,7 @@ export type RefundCharge = { captured: Satang; fee: Satang; refundedSoFar?: Sata
 export function feeReturnedByRefund(charge: RefundCharge, amount: Satang): Satang {
   const refundedSoFar = charge.refundedSoFar ?? 0;
   const feeReturnedSoFar = charge.feeReturnedSoFar ?? 0;
+  // Never negative. feeReturnedSoFar > fee means the ledger is already inconsistent; applyRefund logs that.
   if (charge.captured > 0 && refundedSoFar + amount >= charge.captured) return Math.max(0, charge.fee - feeReturnedSoFar);
   return proportionalFee(charge.fee, charge.captured, amount);
 }
