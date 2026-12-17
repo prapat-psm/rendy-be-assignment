@@ -103,17 +103,14 @@ export async function settleBooking(deps: Deps, ctx: Ctx, input: { bookingId: st
       );
       return planned;
     });
-    const ledgerBefore = await lastLedgerId(deps.pool, booking.id);
     try {
       for (const step of plan.steps) await executeStep(deps, id, booking.id, step);
     } catch (err) {
+      // The bill stays closed: a provider call that failed or timed out may still have gone through, so this cannot
+      // tell whether money moved. The lender's next Settle reprices from the bill as it is then (lowering it works,
+      // raising does not), and the hourly job reports the settlement as stuck until then.
       logger.error('settlement step failed', { settlementId: id, error: String(err) });
-      await withTransaction(deps.pool, async (tx) => {
-        await tx.query(`UPDATE settlements SET status = 'FAILED', outcome = $2 WHERE id = $1`, [id, JSON.stringify({ error: String(err) })]);
-        // No money moved (nothing new in the ledger): reopen the bill, as if Settle had not been tapped. Once something
-        // was captured, released or refunded the bill stays closed, and the lender's next Settle reprices it.
-        if ((await lastLedgerId(tx, booking.id)) === ledgerBefore) await tx.query('DELETE FROM bill_closures WHERE booking_id = $1', [booking.id]);
-      });
+      await deps.pool.query(`UPDATE settlements SET status = 'FAILED', outcome = $2 WHERE id = $1`, [id, JSON.stringify({ error: String(err) })]);
       throw err;
     }
     // The bill may have gone down while the steps ran: close on the bill as it is now.
@@ -231,11 +228,13 @@ export async function reconcileAfterSettlement(deps: Deps, bookingId: string): P
  * it runs. When the booking is busy with another money operation the handler throws, so the bus delivers again.
  */
 export async function onBillEntryAdded(deps: Deps, message: BusMessage): Promise<'reconciled' | 'ignored'> {
-  const bookingId = (message.payload as { bookingId?: unknown } | null)?.bookingId;
+  const { bookingId, amount } = (message.payload as { bookingId?: unknown; amount?: unknown } | null) ?? {};
   if (typeof bookingId !== 'string') {
     logger.error('bill.entry_added: unreadable payload', { messageId: message.id });
     return 'ignored';
   }
+  // An entry that raised the bill was accepted before the bill closed, so a settlement prices it: nothing to refund.
+  if (typeof amount === 'number' && amount > 0) return 'ignored';
   const result = await reconcileAfterSettlement(deps, bookingId);
   if (result === 'busy') throw new Error(`booking ${bookingId} is busy with another money operation; deliver again`);
   return result ? 'reconciled' : 'ignored';
