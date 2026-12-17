@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { addBillEntry, getBill } from '../src/api/bill';
 import { getBooking } from '../src/api/bookings';
@@ -323,5 +324,23 @@ describe('review follow-ups', () => {
     const summary = await getPaymentSummary(deps, renter, { bookingId });
     expect([summary.settlement?.status, summary.balanceDue]).toEqual(['COMPLETED', 0]);
     expect((await runScheduledJobs(deps)).legacyBillsToReview).toContainEqual({ bookingId, pricedTotal: 25_000, chargesTotal: 44_000 });
+  });
+
+  it('migration 006 closes the bill only for settlements that finished, so a FAILED one can still be fixed and settled again', async () => {
+    const done = await settledWithDamage();
+    const { bookingId: failed } = await returnedBooking(deps, terms);
+    // A settlement that failed before this migration, and neither has a closure yet (as on the day of the deploy).
+    await deps.pool.query(
+      `INSERT INTO settlements (id, booking_id, status, plan, outcome, created_by, created_at) VALUES ('stl_failed_${failed}', $1, 'FAILED', $2, $3, $4, now())`,
+      [failed, JSON.stringify({ chargesTotal: 25_000, netPaid: 25_000, owed: 0, steps: [], balanceDue: 0 }), JSON.stringify({ error: 'provider down' }), lender.userId],
+    );
+    await deps.pool.query('DELETE FROM bill_closures WHERE booking_id = ANY($1)', [[done, failed]]);
+    const sql = readFileSync(new URL('../migrations/006_bill_closures.sql', import.meta.url), 'utf8');
+    await deps.pool.query(sql.slice(sql.indexOf('INSERT INTO bill_closures')));
+
+    const { rows } = await deps.pool.query('SELECT booking_id FROM bill_closures WHERE booking_id = ANY($1)', [[done, failed]]);
+    expect(rows.map((r) => r.booking_id)).toEqual([done]);
+    expect(await code(chargeDamage(deps, failed, 20_000))).toBe('ok');
+    expect((await settleBooking(deps, lender, { bookingId: failed })).plan.chargesTotal).toBe(45_000);
   });
 });
