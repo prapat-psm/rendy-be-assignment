@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { logger } from '../src/infra/logger';
 import { logActivity } from '../src/api/bookings';
 import { getPaymentSummary, settleBooking, startPayment } from '../src/api/payments';
 import { handleProviderWebhook } from '../src/api/webhooks';
@@ -133,6 +134,26 @@ describe('deposits already stuck before the fix', () => {
     await deps.pool.query(`UPDATE payment_charges SET status_at = $2 WHERE intent_id = $1`, [intentId, deps.clock.seconds()]);
     const charges = await syncPendingDeposits(deps, bookingId);
     expect(charges.find((c) => c.intentId === intentId)?.status).toBe('requires_payment_method');
+  });
+
+  it('logs a same-second decline and rechecks a replayed processing event before settlement', async () => {
+    const { bookingId, intentId } = await stuckInProcessing();
+    const pi = deps.provider.intents.get(intentId)!;
+    pi.status = 'requires_payment_method';
+    const created = deps.clock.seconds();
+    await deps.pool.query('UPDATE payment_charges SET status_at = $2 WHERE intent_id = $1', [intentId, created]);
+    const log = vi.spyOn(logger, 'info');
+    try {
+      await handleProviderWebhook(deps, deps.provider.emitWebhook('payment_intent.payment_failed', pi, { created }));
+      expect(log).toHaveBeenCalledWith('ignored same-second payment status regression', expect.objectContaining({ from: 'processing', to: pi.status }));
+    } finally {
+      log.mockRestore();
+    }
+    await syncPendingDeposits(deps, bookingId);
+    await handleProviderWebhook(deps, deps.provider.emitWebhook('payment_intent.processing', { ...pi, status: 'processing' }, { created }));
+    expect(await depositLabel(bookingId)).toBe('Payment processing');
+    await syncPendingDeposits(deps, bookingId);
+    expect(await depositLabel(bookingId)).toBe('Waiting for payment');
   });
 
   it('a provider read does not stamp our clock as provider time, so a later webhook still applies', async () => {

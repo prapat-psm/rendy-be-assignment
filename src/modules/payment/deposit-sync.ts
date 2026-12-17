@@ -24,7 +24,13 @@ export async function syncPendingDeposits(deps: Deps, bookingId: string): Promis
     // Compare-and-set: if a webhook moves the row while we read, our read may be the older one. Read again, a few times,
     // and fail closed (same as a provider error) rather than act on a status we could not confirm.
     for (let attempt = 1; ; attempt++) {
-      const pi = await deps.provider.retrievePaymentIntent(charge.intentId);
+      let pi;
+      try {
+        pi = await deps.provider.retrievePaymentIntent(charge.intentId);
+      } catch (error) {
+        logger.error('deposit provider read failed', { bookingId, chargeId: charge.id, attempt });
+        throw error;
+      }
       if (pi.status !== charge.status) logger.info('deposit status refreshed from the provider', { chargeId: charge.id, from: charge.status, to: pi.status });
       // `status_at` is provider time, and a read has none. Keep the time we already have (or the intent's own creation
       // time, also provider time and never later than any of its events), so a provider event stamped after it still

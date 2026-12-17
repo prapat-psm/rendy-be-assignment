@@ -135,6 +135,8 @@ export async function applyPaymentIntent(
       log('payment status moved backwards', { chargeId: charge.id, from: charge.status, to: pi.status, at, source: opts.source ?? 'webhook' });
     }
     await tx.query('UPDATE payment_charges SET status = $2, status_at = $3 WHERE id = $1', [charge.id, pi.status, at]);
+  } else if (!moved && opts.source !== 'provider_read' && charge.statusAt === at && statusRank(pi.status) < statusRank(charge.status)) {
+    logger.info('ignored same-second payment status regression', { chargeId: charge.id, from: charge.status, to: pi.status, at });
   }
   const holdKnown = (await intentLedger(tx, pi.id)).some((e) => e.kind === 'HOLD_PLACED');
   const inserted = await recordFacts(tx, charge, factsFromIntent(pi, { holdKnown }), new Date(at * 1000));
