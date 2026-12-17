@@ -170,4 +170,20 @@ describe('platform fee returned on refunds (BE-4)', () => {
     }
     expect(await ledgerFeeKept(bookingId)).toBe(-1);
   });
+
+  it('a refund webhook answers 500 and records nothing while the provider fee cannot be read, then records it right on redelivery', async () => {
+    const { bookingId, intentId } = await paidBooking(10_001);
+    deps.provider.takeEvents();
+    await deps.provider.dashboardRefund(intentId, 3_333);
+    const events = deps.provider.takeEvents();
+    const read = vi.spyOn(deps.provider, 'refundFeeReturned').mockRejectedValue(new Error('provider unavailable'));
+    try {
+      for (const event of events) expect((await handleProviderWebhook(deps, event)).status).toBe(500);
+    } finally {
+      read.mockRestore();
+    }
+    expect((await getPaymentSummary(deps, lender, { bookingId })).refunded).toBe(0);
+    for (const event of events) expect((await handleProviderWebhook(deps, event)).status).toBe(200);
+    expect(await ledgerFeeKept(bookingId)).toBe(await providerFeeKept(intentId));
+  });
 });
