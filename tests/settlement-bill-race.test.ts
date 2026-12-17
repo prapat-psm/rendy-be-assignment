@@ -361,4 +361,20 @@ describe('review follow-ups', () => {
     expect(later).toContainEqual(expect.objectContaining({ bookingId: executing, status: 'EXECUTING' }));
     expect(later).toContainEqual(expect.objectContaining({ bookingId: failed, status: 'FAILED' }));
   });
+
+  it('reopens the bill when a settlement fails before any money moved', async () => {
+    const { bookingId } = await returnedBooking(deps, terms);
+    const release = deps.provider.cancelPaymentIntent.bind(deps.provider);
+    deps.provider.cancelPaymentIntent = async () => {
+      throw new Error('provider timeout');
+    };
+    try {
+      expect(await code(settleBooking(deps, lender, { bookingId }))).toContain('provider timeout');
+    } finally {
+      deps.provider.cancelPaymentIntent = release;
+    }
+    // Nothing was collected, so the lender can still add the damage they found, and the next Settle collects it.
+    expect(await code(chargeDamage(deps, bookingId, 20_000))).toBe('ok');
+    expect((await settleBooking(deps, lender, { bookingId })).plan.chargesTotal).toBe(45_000);
+  });
 });
