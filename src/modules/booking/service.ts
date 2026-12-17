@@ -5,7 +5,7 @@ import { badRequest, conflict, forbidden, notFound } from '../../shared/errors';
 import { newId } from '../../shared/ids';
 import { insertEntry } from '../bill/repository';
 import { findListing } from '../listing/repository';
-import { ACTIVITY_RULES, availableActions, bookingPhase } from './lifecycle';
+import { ACTIVITY_RULES, ENDED_PHASES, availableActions, bookingPhase, fitsPhase } from './lifecycle';
 import * as repo from './repository';
 import { ACTIVITY_TYPES, type ActivityType, type ActorRole, type Booking, type BookingActivity, type BookingPhase } from './types';
 
@@ -77,12 +77,22 @@ export async function logActivity(deps: Deps, ctx: Ctx, input: { bookingId: stri
 
   const rule = ACTIVITY_RULES[type];
   if (!rule.actors.includes(role)) forbidden(`A ${role.toLowerCase()} cannot ${type} a booking`);
-  if (type === 'cancel' && role === 'RENTER') {
-    // Once the rent is paid only the lender may cancel (they refund the renter).
-    if ((await repo.paidAmount(deps.pool, booking.id)) > 0) forbidden('This booking is paid; ask the lender to cancel it');
-  }
 
   return withTransaction(deps.pool, async (tx) => {
+    // Decide on the booking as it is now: lock it, then read its history. Two changes to one booking take turns here,
+    // and the second sees what the first wrote.
+    const phase = await lockBookingAndPhase(tx, booking.id);
+    if (!fitsPhase(rule, phase)) {
+      if (ENDED_PHASES.includes(phase)) conflict(`This booking has already ended (${phase})`);
+      conflict(`This booking is now ${phase.replaceAll('_', ' ')}. You cannot ${type.replaceAll('_', ' ')} it`);
+    }
+    if (type === 'cancel' && role === 'RENTER') {
+      // Once the rent is paid only the lender may cancel (they refund the renter). Read under the lock: payment records
+      // money holding the booking FOR SHARE, so a payment landing right now is either committed and seen here, or
+      // waits until this cancel is committed.
+      if ((await repo.paidAmount(tx, booking.id)) > 0) forbidden('This booking is paid; ask the lender to cancel it');
+    }
+
     const at = deps.clock.now();
     const activity = await repo.insertActivity(tx, { bookingId: booking.id, type, actorId: ctx.userId, actorRole: role, note: input.note ?? null, at });
     if (rule.topic) {
