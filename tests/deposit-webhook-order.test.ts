@@ -190,6 +190,16 @@ describe('deposits already stuck before the fix', () => {
     expect(await depositLabel(first.bookingId)).toBe('Deposit held');
   });
 
+  it('records newly discovered holds at observation time while keeping provider time for ordering', async () => {
+    const { bookingId, intentId } = await depositCheckedOut();
+    const created = deps.provider.intents.get(intentId)!.created;
+    deps.clock.tick(60_000);
+    const charges = await syncPendingDeposits(deps, bookingId);
+    expect(charges.find((charge) => charge.intentId === intentId)?.statusAt).toBe(created);
+    const { rows } = await deps.pool.query("SELECT occurred_at FROM ledger_entries WHERE intent_id = $1 AND kind = 'HOLD_PLACED'", [intentId]);
+    expect(rows).toEqual([{ occurred_at: deps.clock.now() }]);
+  });
+
   it('a provider read does not stamp our clock as provider time, so a later webhook still applies', async () => {
     const { bookingId, intentId } = await stuckInProcessing();
     const stuckAt = Number((await deps.pool.query('SELECT status_at FROM payment_charges WHERE intent_id = $1', [intentId])).rows[0].status_at);
