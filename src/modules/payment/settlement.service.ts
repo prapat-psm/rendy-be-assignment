@@ -146,14 +146,14 @@ async function executeStep(deps: Deps, settlementId: string, bookingId: string, 
 }
 
 /** Closes the settlement on the money as the ledger has it now. The first close announces `payment.booking.settled`. */
-async function finish(deps: Deps, settlementId: string, chargesTotal: Satang): Promise<Settlement> {
+async function finish(deps: Deps, settlementId: string, chargesTotal: Satang, opts: { legacy?: boolean } = {}): Promise<Settlement> {
   const { rows } = await deps.pool.query<Row>('SELECT * FROM settlements WHERE id = $1', [settlementId]);
   const settlement = toSettlement(rows[0]!);
   const money = await loadBookingMoney(deps.pool, settlement.bookingId);
   const balanceDue = Math.max(0, chargesTotal - money.netPaid);
   const outcome: SettlementOutcome = {
     balanceDue,
-    chargesTotal,
+    ...(opts.legacy ? {} : { chargesTotal }),
     overpaid: Math.max(0, money.netPaid - chargesTotal),
     checkpoint: await lastLedgerId(deps.pool, settlement.bookingId),
     closedAt: deps.clock.now().toISOString(),
@@ -183,27 +183,40 @@ async function finish(deps: Deps, settlementId: string, chargesTotal: Satang): P
  * holding the money lock.
  */
 async function squareUp(deps: Deps, settlementId: string, bookingId: string): Promise<Settlement> {
-  const chargesTotal = (await chargesTotalOf(deps.pool, bookingId)) ?? 0;
+  const settlement = (await findSettlement(deps.pool, bookingId))!;
+  const bill = (await chargesTotalOf(deps.pool, bookingId)) ?? 0;
+  // A settlement written before BE-5 (outcome without chargesTotal) may have a bill above what it priced: an entry that
+  // was never collected. Billing that is for people to decide (legacyBillsToReview), so it is squared up on at most
+  // what it priced, and keeps no chargesTotal so it stays in review.
+  const legacy = settlement.outcome !== null && settlement.outcome.chargesTotal === undefined;
+  const chargesTotal = legacy ? Math.min(bill, settlement.plan.chargesTotal) : bill;
   const money = await loadBookingMoney(deps.pool, bookingId);
   if (money.netPaid > chargesTotal) {
     const plan = planSettlement({ chargesTotal, netPaid: money.netPaid, holds: [], refundable: money.charges.map((c) => ({ intentId: c.intentId, refundable: c.refundable })) });
     for (const step of plan.steps) await executeStep(deps, settlementId, bookingId, step);
   }
-  return finish(deps, settlementId, chargesTotal);
+  return finish(deps, settlementId, chargesTotal, { legacy });
 }
 
 /**
  * Money that moved after a settlement closed (a late webhook, a balance paid, a refund from the dashboard), or a bill
- * that went down after it: square the settlement up again. Returns 'busy' when another money operation holds the
+ * that went down after it: square the settlement up again. Returns 'busy' when a settlement or another money operation holds the
  * booking; the caller retries, and the hourly job is the backstop.
  */
 export async function reconcileAfterSettlement(deps: Deps, bookingId: string): Promise<Settlement | null | 'busy'> {
   const settlement = await findSettlement(deps.pool, bookingId);
-  // A settlement still running will close on the bill as it reads it; a change it may have missed is retried.
-  if (settlement?.status === 'EXECUTING') return 'busy';
-  if (!settlement || !isFinished(settlement)) return null;
-  const done = await withMoneyLock(deps, bookingId, 'skip', () => squareUp(deps, settlement.id, bookingId));
-  return done ?? 'busy';
+  if (!settlement || settlement.status === 'FAILED') return null;
+  const done = await withMoneyLock(deps, bookingId, 'skip', async () => {
+    const now = (await findSettlement(deps.pool, bookingId))!;
+    if (isFinished(now)) return squareUp(deps, now.id, bookingId);
+    // EXECUTING, yet we hold the money lock: the settlement that wrote it died during its provider calls. Retrying
+    // cannot help; the lender's next Settle reprices from the bill as it is then.
+    logger.warn('settlement left EXECUTING with nobody running it; retry Settle', { bookingId, settlementId: now.id });
+    return 'stuck' as const;
+  });
+  // null: the lock is taken, so a settlement (EXECUTING) or another money operation is running now. Retry after it.
+  if (done === null) return 'busy';
+  return done === 'stuck' ? null : done;
 }
 
 /**
