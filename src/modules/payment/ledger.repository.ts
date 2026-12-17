@@ -130,7 +130,9 @@ export async function applyPaymentIntent(
   if (moved) logger.info('provider read skipped: status changed while reading', { chargeId: charge.id, now: charge.status, read: pi.status });
   if (!moved && shouldApplyStatus({ currentStatus: charge.status, currentAt: charge.statusAt, incomingStatus: pi.status, incomingAt: at, source: opts.source })) {
     if (statusRank(pi.status) < statusRank(charge.status)) {
-      logger.warn('payment status moved backwards', { chargeId: charge.id, from: charge.status, to: pi.status, at });
+      // A provider read moving the status back is expected (it corrects a stale projection); a webhook doing it is not.
+      const log = opts.source === 'provider_read' ? logger.info : logger.warn;
+      log('payment status moved backwards', { chargeId: charge.id, from: charge.status, to: pi.status, at, source: opts.source ?? 'webhook' });
     }
     await tx.query('UPDATE payment_charges SET status = $2, status_at = $3 WHERE id = $1', [charge.id, pi.status, at]);
   }

@@ -20,9 +20,9 @@ export async function syncPendingDeposits(deps: Deps, bookingId: string): Promis
   for (const charge of pending) {
     const pi = await deps.provider.retrievePaymentIntent(charge.intentId);
     if (pi.status !== charge.status) logger.info('deposit status refreshed from the provider', { chargeId: charge.id, from: charge.status, to: pi.status });
-    // `status_at` is provider time, and a read has none. Keep the time we already have, so a provider event stamped
+    // `status_at` is provider time, and a read has none. Keep the time we already have (or the intent's own creation time, also provider time and never later than any of its events), so a provider event stamped
     // after it still applies even if our clock runs ahead; the provider read wins the tie at that second.
-    const at = charge.statusAt ?? deps.clock.seconds();
+    const at = charge.statusAt ?? pi.created;
     await withTransaction(deps.pool, (tx) => applyPaymentIntent(tx, pi, at, { source: 'provider_read', expected: { status: charge.status, statusAt: charge.statusAt } }));
   }
   return chargesOf(deps.pool, bookingId);

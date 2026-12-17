@@ -41,6 +41,7 @@ export function shouldApplyStatus(input: {
   if (input.currentStatus === input.incomingStatus) return false;
   if (input.currentStatus && isTerminal(input.currentStatus)) return false;
   if (input.currentAt != null && input.incomingAt < input.currentAt) return false;
-  if (input.currentAt != null && input.incomingAt === input.currentAt && input.source !== 'provider_read') return statusRank(input.incomingStatus) > statusRank(input.currentStatus ?? '');
+  const sameSecond = input.currentAt != null && input.incomingAt === input.currentAt;
+  if (sameSecond && input.source !== 'provider_read') return statusRank(input.incomingStatus) > statusRank(input.currentStatus ?? '');
   return true;
 }
