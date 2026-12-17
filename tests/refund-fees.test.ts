@@ -144,4 +144,30 @@ describe('platform fee returned on refunds (BE-4)', () => {
       warn.mockRestore();
     }
   });
+
+  it('a refund that already failed at the provider when its first webhook arrives nets to zero fee returned', async () => {
+    const { bookingId, intentId } = await paidBooking(10_001);
+    deps.provider.takeEvents();
+    const r = await deps.provider.createRefund({ intentId, amount: 10_001, metadata: { lendlotRequestedBy: lender.userId } });
+    await deps.provider.failRefund(r.id); // the stale "succeeded" event is delivered after the refund failed
+    await deliverWebhooks(deps);
+    expect(await providerFeeKept(intentId)).toBe(1_000);
+    expect(await ledgerFeeKept(bookingId)).toBe(1_000);
+  });
+
+  it('warns when the provider reports a fee outside what is left to return, and still records its figure', async () => {
+    const { bookingId, intentId } = await paidBooking(10_001);
+    deps.provider.takeEvents();
+    const warn = vi.spyOn(logger, 'warn');
+    const read = vi.spyOn(deps.provider, 'refundFeeReturned').mockResolvedValue(1_001);
+    try {
+      await deps.provider.createRefund({ intentId, amount: 10_001, metadata: { lendlotRequestedBy: lender.userId } });
+      await deliverWebhooks(deps);
+      expect(warn).toHaveBeenCalledWith('provider reports a refund fee outside what is left to return', expect.objectContaining({ intentId, providerFee: 1_001 }));
+    } finally {
+      read.mockRestore();
+      warn.mockRestore();
+    }
+    expect(await ledgerFeeKept(bookingId)).toBe(-1);
+  });
 });

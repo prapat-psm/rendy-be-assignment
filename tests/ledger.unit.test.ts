@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { bookingMoney, factsFromIntent, factsFromRefund, type LedgerFact } from '../src/modules/payment/ledger';
+import { bookingMoney, factsFromIntent, factsFromRefund, feeReturnedByRefund, type LedgerFact } from '../src/modules/payment/ledger';
 
 const hold = { id: 'pi_h', captureMethod: 'manual' as const, amount: 100_000, applicationFeeAmount: null };
 
@@ -59,6 +59,22 @@ describe('factsFromRefund: the fee the provider returns (BE-4)', () => {
     const failed = { ...refundOf('re_3', 3_335), status: 'failed' };
     const facts = factsFromRefund(failed, charge, { refundKnown: true, returnedFee: 334 });
     expect(facts).toEqual([{ kind: 'REFUND_REVERSED', objectId: 're_3', intentId: 'pi_1', amount: 3_335, platformFee: 334 }]);
+  });
+});
+
+describe('feeReturnedByRefund edge cases', () => {
+  it('returns nothing when nothing was captured or the amount is zero', () => {
+    expect(feeReturnedByRefund({ captured: 0, fee: 0 }, 100)).toBe(0);
+    expect(feeReturnedByRefund({ captured: 10_000, fee: 1_000 }, 0)).toBe(0);
+  });
+
+  it('a single full refund, or one that goes past what is left, returns all the remaining fee', () => {
+    expect(feeReturnedByRefund({ captured: 10_000, fee: 1_000 }, 10_000)).toBe(1_000);
+    expect(feeReturnedByRefund({ captured: 10_000, fee: 1_000, refundedSoFar: 9_000, feeReturnedSoFar: 900 }, 5_000)).toBe(100);
+  });
+
+  it('never returns a negative fee, even when the ledger already shows too much returned (applyRefund warns)', () => {
+    expect(feeReturnedByRefund({ captured: 10_000, fee: 1_000, refundedSoFar: 5_000, feeReturnedSoFar: 1_001 }, 5_000)).toBe(0);
   });
 });
 
