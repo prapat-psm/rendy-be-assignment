@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getBooking, logActivity } from '../src/api/bookings';
 import { startPayment } from '../src/api/payments';
-import { applyPaymentIntent } from '../src/modules/payment/ledger.repository';
+import { applyPaymentIntent, loadBookingMoney } from '../src/modules/payment/ledger.repository';
+import { handleProviderWebhook } from '../src/api/webhooks';
+import { Topic } from '../src/shared/events';
 import { acceptedBooking, createTestEnv, lender, payRent, renter, requestedBooking, runWorkers, type TestDeps } from '../src/dev/scenario';
 import { isAppError } from '../src/shared/errors';
 
@@ -94,6 +96,83 @@ describe('BE-2: a booking gets one decision', () => {
       payment.release();
     }
     expect(await history(bookingId)).toEqual(['request', 'accept']);
+  });
+
+  it.each([0, 3_000, 20_000])('refunds late rent when %i satang was already refunded outside the app', async (alreadyRefunded) => {
+    const { bookingId } = await acceptedBooking(deps, { pricePerDay: 20_000 });
+    const input = { bookingId, purpose: 'RENT' as const, requestId: randomUUID() };
+    const { intentId } = await startPayment(deps, renter, input);
+    await logActivity(deps, renter, { bookingId, type: 'cancel' });
+    await runWorkers(deps);
+    expect(await outcome(startPayment(deps, renter, input))).toBe('CONFLICT');
+    await deps.provider.completeCheckout(intentId);
+    const events = deps.provider.takeEvents().reverse();
+    for (const event of [...events, ...events]) expect((await handleProviderWebhook(deps, event)).status).toBe(200);
+    if (alreadyRefunded) await deps.provider.dashboardRefund(intentId, alreadyRefunded);
+
+    await runWorkers(deps);
+    expect(deps.bus.redeliver((m) => m.key === bookingId && m.topic === Topic.LateRentPayment)).toBe(1);
+    await runWorkers(deps);
+    const refunds = await deps.provider.listRefunds(intentId);
+    expect(refunds.map((r) => r.amount).sort((a, b) => a - b)).toEqual(
+      [alreadyRefunded, 20_000 - alreadyRefunded].filter(Boolean).sort((a, b) => a - b),
+    );
+    expect((await loadBookingMoney(deps.pool, bookingId)).netPaid).toBe(0);
+    expect(deps.bus.deadLetters).toHaveLength(0);
+  });
+
+  it('recovers a provider refund whose response was lost before recording it', async () => {
+    const { bookingId } = await acceptedBooking(deps, { pricePerDay: 20_000 });
+    const { intentId } = await startPayment(deps, renter, { bookingId, purpose: 'RENT', requestId: randomUUID() });
+    await logActivity(deps, renter, { bookingId, type: 'cancel' });
+    await deps.provider.completeCheckout(intentId);
+    for (const event of deps.provider.takeEvents()) await handleProviderWebhook(deps, event);
+    const create = deps.provider.createRefund.bind(deps.provider);
+    const spy = vi.spyOn(deps.provider, 'createRefund').mockImplementationOnce(async (input) => {
+      await create(input);
+      throw new Error('provider response lost');
+    });
+    try {
+      await runWorkers(deps);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(await deps.provider.listRefunds(intentId)).toHaveLength(1);
+      expect((await loadBookingMoney(deps.pool, bookingId)).netPaid).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('keeps the outbox unchanged for forbidden and conflicting decisions on a paid in-rental booking', async () => {
+    const { bookingId } = await acceptedBooking(deps, { pricePerDay: 20_000 });
+    await payRent(deps, bookingId);
+    await logActivity(deps, lender, { bookingId, type: 'handover' });
+    const messages = () => deps.pool.query('SELECT message_id FROM outbox WHERE key = $1 ORDER BY id', [bookingId]);
+    const before = await messages();
+    expect(await outcome(logActivity(deps, lender, { bookingId, type: 'cancel' }))).toBe('CONFLICT');
+    expect(await outcome(logActivity(deps, renter, { bookingId, type: 'accept' }))).toBe('FORBIDDEN');
+    expect((await messages()).rows).toEqual(before.rows);
+  });
+
+  it('rejects a conflicting direct SQL decision even when both writers bypass the booking service', async () => {
+    const { bookingId } = await requestedBooking(deps, { pricePerDay: 20_000 });
+    const sql = `INSERT INTO booking_activities (booking_id, type, actor_id, actor_role, created_at)
+      VALUES ($1, $2, 'cohost', 'LENDER', now())`;
+    const writer = await deps.pool.connect();
+    try {
+      await writer.query('BEGIN');
+      await writer.query(sql, [bookingId, 'accept']);
+      const pid = (await writer.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      const rejected = deps.pool.query(sql, [bookingId, 'decline']).then(() => null, (err) => err.code);
+      await waitUntilBlockedBy(pid);
+      await writer.query('COMMIT');
+      expect(await rejected).toBe('23514');
+    } finally {
+      await writer.query('ROLLBACK');
+      writer.release();
+    }
+    await deps.pool.query(sql, [bookingId, 'cancel']);
+    await expect(deps.pool.query(sql, [bookingId, 'accept'])).rejects.toMatchObject({ code: '23514' });
+    expect(await history(bookingId)).toEqual(['request', 'accept', 'cancel']);
   });
 
   describe('edge cases', () => {

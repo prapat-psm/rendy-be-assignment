@@ -23,6 +23,8 @@ export async function startPayment(deps: Deps, ctx: Ctx, input: { bookingId: str
   if (!booking) return notFound('Booking not found');
   if (booking.renterId !== ctx.userId) forbidden('Only the renter pays for a booking');
 
+  if (booking.phase === 'cancelled') conflict('Nothing to pay on a cancelled booking');
+
   const { rows: same } = await deps.pool.query<{ id: string; intent_id: string; amount: number }>(
     'SELECT id, intent_id, amount FROM payment_charges WHERE request_id = $1',
     [input.requestId],

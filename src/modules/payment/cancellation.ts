@@ -3,7 +3,10 @@ import { withTransaction } from '../../infra/db/pool';
 import { logger } from '../../infra/logger';
 import type { BusMessage } from '../../infra/outbox/bus';
 import type { BookingEventPayload } from '../../shared/events';
-import { applyPaymentIntent, chargesOf } from './ledger.repository';
+import type { LateRentPaymentPayload } from '../../shared/events';
+import { withMoneyLock } from './money-lock';
+import { syncRefundsBeforeRefund } from './refund-guard';
+import { applyRefund, applyPaymentIntent, chargesOf } from './ledger.repository';
 
 const CONSUMER = 'payment.release-holds-on-cancel';
 
@@ -27,4 +30,16 @@ export async function releaseHoldsOnCancel(deps: Deps, message: BusMessage): Pro
     message.id,
     deps.clock.now(),
   ]);
+}
+
+/** A delayed or retried delivery refunds only the amount still held by the provider. */
+export async function refundLateRent(deps: Deps, message: BusMessage): Promise<void> {
+  const { bookingId, intentId } = message.payload as LateRentPaymentPayload;
+  await withMoneyLock(deps, bookingId, 'wait', async () => {
+    const money = await syncRefundsBeforeRefund(deps, { bookingId, intentId });
+    const amount = money.charges.find((charge) => charge.intentId === intentId)?.refundable ?? 0;
+    if (!amount) return;
+    const refund = await deps.provider.createRefund({ intentId, amount, metadata: { lendlotRequestedBy: 'system:booking-cancelled' } });
+    await withTransaction(deps.pool, (tx) => applyRefund(tx, deps, refund, refund.created));
+  });
 }
