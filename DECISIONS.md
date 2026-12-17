@@ -35,6 +35,7 @@ Worked test first: each behaviour below has a red commit (test watched failing f
   - `feeReturnedByRefund` implements the provider rule. `applyRefund` (`ledger.repository.ts`) passes it the refunds already live on the PaymentIntent (REFUND entries not reversed, this one excluded).
   - A reversal takes back the `platform_fee` stored on that refund's REFUND entry.
   - `providerFeeReturned` reads `provider.refundFeeReturned` for every refund we record (webhook, pre-refund sync, lender refund, settlement refund), before the transaction. The provider's figure wins; the rule is the fallback. In the webhook path a failed read throws, so the provider redelivers. Right after our own `createRefund` a failed read falls back to the rule: the money has moved and must be recorded.
+  - On legacy partial captures a zero-fee refund matching HOLD_RELEASED can distort the final-refund calculation. Exclude at most one matching entry when a genuine refund of that size must have returned a positive fee. Tiny refunds that round to zero still need BE-3 classification.
   - No migration: the schema is unchanged.
   - If the ledger already shows more fee returned than taken on a charge (only possible with data recorded by the old rule), `applyRefund` logs a warning with the intent and refund ids instead of silently clamping the remainder to 0.
 - **Risks accepted (from review):**
@@ -42,6 +43,7 @@ Worked test first: each behaviour below has a red commit (test watched failing f
   - Every unrecorded refund webhook now reads the fee from the provider (before: only dashboard refunds). If the provider API is down those webhooks answer 500 and are redelivered later, which is the existing retry contract; recording our own refunds in the request path does not depend on it (fallback). `syncRefundsBeforeRefund` reads only refunds the ledger does not have yet, so the extra calls under the money lock are the same N as the refunds it already had to record.
   - The fee read right after our own refund runs inside the booking's money lock (the refund must be recorded before the next one is priced). A slow provider holds the lock longer and a concurrent refund gets CONFLICT. The caller limits this read to five seconds. The transport should also cancel outstanding requests on timeout. On timeout the existing fallback applies the rule. (The provider's create-refund response does not include the fee returned, so the extra read is needed.)
 - **Tests added:** `tests/refund-fees.test.ts`, each comparing our ledger with what the provider keeps:
+  - a stalled fee read reaches the five-second fallback, and a ฿60 capture with ฿40 released and ฿20 refunded leaves ฿4 in fees even when the fee lookup fails.
   - the ticket case (three partial refunds, fee kept 0);
   - all three refunds fail, the last one to fail takes back 334 (fee kept 1000);
   - two refunds whose webhooks arrive newest first, then the one that emptied the charge fails (667 kept on both sides);
