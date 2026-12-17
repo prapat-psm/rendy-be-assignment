@@ -102,6 +102,16 @@ export function isHoldRemainderRefund(refund: RefundSnapshot, intentEntries: rea
   return Math.abs(refund.created - capturedAt) <= HOLD_REMAINDER_WINDOW_SECONDS;
 }
 
+/**
+ * When the remainder rule could also match a dashboard refund: one of the same amount needs captured >= released (a
+ * refund cannot exceed what was captured). Only the webhook fallback guesses; settlement records the remainder from the
+ * provider right after its own capture.
+ */
+export function isAmbiguousHoldRemainder(refund: RefundSnapshot, intentEntries: readonly LedgerEntry[]): boolean {
+  const captured = intentEntries.filter((e) => e.kind === 'HOLD_CAPTURED' && e.intentId === refund.paymentIntentId).reduce((s, e) => s + e.amount, 0);
+  return captured >= refund.amount;
+}
+
 /** The fact recorded for a hold remainder Refund: it marks the Refund as known and moves no money. */
 export function holdRemainderFact(refund: RefundSnapshot): LedgerFact {
   return { kind: 'HOLD_REMAINDER_REFUND', objectId: refund.id, intentId: refund.paymentIntentId, amount: refund.amount, platformFee: 0 };
