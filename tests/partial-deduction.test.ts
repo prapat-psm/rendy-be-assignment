@@ -144,6 +144,20 @@ describe('other refunds on a partly captured deposit', () => {
     expect((await ledgerOf(deps.pool, bookingId)).filter((e) => e.kind === 'HOLD_REMAINDER_REFUND')).toHaveLength(1);
   });
 
+  it('a recorded remainder that the provider later reports failed changes nothing', async () => {
+    const { bookingId, deposit } = await deductedBooking();
+    deps.clock.tick(71_000);
+    await deliverWebhooks(deps);
+    const rest = [...deps.provider.refunds.values()].find((r) => r.paymentIntentId === deposit!.intentId)!;
+    const failed = deps.provider.emitWebhook('refund.updated', { ...rest, status: 'failed' });
+    expect((await handleProviderWebhook(deps, failed)).status).toBe(200);
+    await runScheduledJobs(deps);
+    await expectDeducted(bookingId);
+    const kinds = (await ledgerOf(deps.pool, bookingId)).map((e) => e.kind);
+    expect(kinds.filter((k) => k === 'HOLD_REMAINDER_REFUND')).toHaveLength(1);
+    expect(kinds).not.toContain('REFUND_REVERSED');
+  });
+
   it('a dashboard refund on the captured part is still an outside refund', async () => {
     const { bookingId, deposit } = await deductedBooking();
     await deliverWebhooks(deps);
