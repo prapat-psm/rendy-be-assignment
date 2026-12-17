@@ -11,7 +11,7 @@ import type { Satang } from '../../shared/money';
 import { chargesTotalOf, closeLockedBill } from '../bill/repository';
 import { bookingWithPhase, lockBookingAndPhase, type Ctx } from '../booking/service';
 import { platformFee } from './fees';
-import { applyPaymentIntent, applyRefund, chargesOf, lastLedgerId, loadBookingMoney, providerFeeReturned } from './ledger.repository';
+import { applyPaymentIntent, applyRefund, chargesOf, lastLedgerId, loadBookingMoney, providerFeeReturned, recordHoldRemainderFromProvider } from './ledger.repository';
 import { withMoneyLock } from './money-lock';
 import { syncRefundsBeforeRefund } from './refund-guard';
 import { planSettlement, type SettlementPlan, type SettlementStep } from './settlement-plan';
@@ -128,6 +128,25 @@ async function executeStep(deps: Deps, settlementId: string, bookingId: string, 
         applicationFeeAmount: platformFee(step.amount, deps.config.platformFeeBps),
       });
       await withTransaction(deps.pool, (tx) => applyPaymentIntent(tx, pi, deps.clock.seconds()));
+      if (pi.amountReceived < pi.amount) {
+        // BE-3: the provider answers a partial capture with its own Refund for the rest of the hold. Record it now, while
+        // we know it came from this capture. A failure here is not the settlement's: the webhook still classifies it.
+        try {
+          const refunds = await deps.provider.listRefunds(pi.id);
+          const released = pi.amount - pi.amountReceived;
+          if (released <= pi.amountReceived) {
+            // An account may omit the remainder entirely. Verify a possible dashboard refund before tagging it.
+            const candidates = refunds.filter((r) => r.amount === released && (r.status === 'succeeded' || r.status === 'pending'));
+            if (candidates.length === 1) {
+              const fee = await deps.provider.refundFeeReturned(candidates[0]!.id);
+              if (fee !== 0 || (pi.applicationFeeAmount ?? 0) * released < pi.amountReceived) return;
+            }
+          }
+          await withTransaction(deps.pool, (tx) => recordHoldRemainderFromProvider(tx, pi, refunds, deps.clock.seconds()));
+        } catch (err) {
+          logger.error('could not record the hold remainder after capture; its webhook falls back to the amount-and-time rule', { intentId: pi.id, error: String(err) });
+        }
+      }
       return;
     }
     case 'RELEASE_HOLD': {
