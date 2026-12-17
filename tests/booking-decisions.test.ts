@@ -1,4 +1,5 @@
-import { drainOutbox } from '../src/app/workers';
+import { drainOutbox, runScheduledJobs } from '../src/app/workers';
+import { withMoneyLock } from '../src/modules/payment/money-lock';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getBooking, logActivity } from '../src/api/bookings';
@@ -120,6 +121,45 @@ describe('BE-2: a booking gets one decision', () => {
     );
     expect((await loadBookingMoney(deps.pool, bookingId)).netPaid).toBe(0);
     expect(deps.bus.deadLetters).toHaveLength(0);
+  });
+
+  it('refunds late rent in the hourly job when the bus gave up because the money lock stayed busy', async () => {
+    const { bookingId } = await acceptedBooking(deps, { pricePerDay: 20_000 });
+    const { intentId } = await startPayment(deps, renter, { bookingId, purpose: 'RENT', requestId: randomUUID() });
+    await logActivity(deps, renter, { bookingId, type: 'cancel' });
+    await runWorkers(deps);
+    await deps.provider.completeCheckout(intentId);
+    for (const event of deps.provider.takeEvents()) await handleProviderWebhook(deps, event);
+
+    // A long money operation (a settlement calling the provider) holds the lock through every delivery attempt.
+    let unlock!: () => void;
+    const busy = new Promise<void>((resolve) => (unlock = resolve));
+    let locked!: () => void;
+    const held = new Promise<void>((resolve) => (locked = resolve));
+    const holder = withMoneyLock(deps, bookingId, 'wait', async () => {
+      locked();
+      await busy;
+    });
+    await held;
+    try {
+      await runWorkers(deps);
+    } finally {
+      unlock();
+      await holder;
+    }
+    const parked = deps.bus.deadLetters.filter((d) => d.message.key === bookingId);
+    expect(parked.map((d) => d.message.topic)).toEqual([Topic.LateRentPayment]);
+    expect(await deps.provider.listRefunds(intentId)).toHaveLength(0);
+
+    await runScheduledJobs(deps);
+    expect((await deps.provider.listRefunds(intentId)).map((r) => r.amount)).toEqual([20_000]);
+    expect((await loadBookingMoney(deps.pool, bookingId)).netPaid).toBe(0);
+
+    await runScheduledJobs(deps);
+    expect(await deps.provider.listRefunds(intentId)).toHaveLength(1);
+    const others = deps.bus.deadLetters.filter((d) => d.message.key !== bookingId);
+    deps.bus.deadLetters.length = 0;
+    deps.bus.deadLetters.push(...others);
   });
 
   it('requeues duplicate deliveries without holding pool connections while a refund is in progress', async () => {
