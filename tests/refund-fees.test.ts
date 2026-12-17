@@ -132,7 +132,7 @@ describe('platform fee returned on refunds (BE-4)', () => {
   it('warns when the ledger already shows more fee returned than was taken, instead of hiding it', async () => {
     const { bookingId, chargeId, intentId } = await paidBooking(10_001);
     await refund(bookingId, chargeId, 3_333);
-    // A refund recorded wrongly in the past (say by the old rule): 1 satang more fee than the provider returned.
+    // A refund recorded wrongly in the past: 333 + 668 = 1001 satang of fee returned on a charge whose fee was 1000.
     await deps.pool.query(`UPDATE ledger_entries SET platform_fee = platform_fee + 668 WHERE intent_id = $1 AND kind = 'REFUND'`, [intentId]);
     const warn = vi.spyOn(logger, 'warn');
     const read = vi.spyOn(deps.provider, 'refundFeeReturned').mockRejectedValue(new Error('provider unavailable'));
