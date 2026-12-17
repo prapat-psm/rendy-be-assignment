@@ -1,6 +1,7 @@
 import { claimUnpublished } from '../infra/outbox/outbox';
 import { logger } from '../infra/logger';
 import { refreshProcessingCharges } from '../modules/payment/deposit-sync';
+import { sweepLateRentRefunds } from '../modules/payment/cancellation';
 import { reconcileSettledBookings } from '../modules/payment/settlement.service';
 import type { Deps } from './deps';
 
@@ -31,5 +32,6 @@ export async function runScheduledJobs(deps: Deps): Promise<{ reconciled: number
   const refreshErrors = await refreshProcessingCharges(deps);
   const result = await reconcileSettledBookings(deps);
   if (result.errors) logger.warn('scheduled reconcile had errors', result);
-  return { reconciled: result.checked, errors: result.errors + refreshErrors };
+  const lateRent = await sweepLateRentRefunds(deps);
+  return { reconciled: result.checked, errors: result.errors + refreshErrors + lateRent.errors };
 }

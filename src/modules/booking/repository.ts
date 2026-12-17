@@ -37,6 +37,14 @@ export async function findBooking(db: Queryable, id: string): Promise<Booking | 
   return rows[0] ? toBooking(rows[0]) : null;
 }
 
+/**
+ * Takes the booking row FOR UPDATE for the rest of the transaction: one change to a booking at a time. Payment holds the
+ * row FOR SHARE while it records money, so the two take turns.
+ */
+export async function lockBooking(db: Queryable, id: string): Promise<void> {
+  await db.query('SELECT id FROM bookings WHERE id = $1 FOR UPDATE', [id]);
+}
+
 export async function insertBooking(db: Queryable, b: Omit<Booking, 'settlementStatus' | 'settlementId' | 'settledAt'>): Promise<void> {
   await db.query(
     `INSERT INTO bookings (id, listing_id, renter_id, lender_id, start_date, end_date, deposit_amount, created_at)
