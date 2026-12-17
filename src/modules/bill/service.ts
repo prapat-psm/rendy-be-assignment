@@ -39,7 +39,7 @@ export async function addBillEntry(
     if ((await lockBill(tx, booking.id)).closed) {
       // Payment has priced (or is pricing) the settlement. A charge now would never be collected; a correction
       // downwards is refunded when payment squares the settlement up (payment.square-up-on-bill-change).
-      if (input.amount > 0) conflict('The bill is closed: the booking is being settled or is settled. You can only lower it now');
+      if (input.amount > 0) conflict('The bill is closed: the booking is being settled or is settled (if the last Settle failed, settle again). You can only lower it now');
     } else {
       const phase = bookingPhase((await listActivities(tx, booking.id)).map((a) => a.type));
       if (!BILLABLE_PHASES.includes(phase)) conflict(`The bill cannot change in phase ${phase}`);
