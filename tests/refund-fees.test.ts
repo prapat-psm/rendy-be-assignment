@@ -121,6 +121,20 @@ describe('platform fee returned on refunds (BE-4)', () => {
     }
   });
 
+  it('offers a retry before issuing a refund when a dashboard fee cannot be read', async () => {
+    const { bookingId, chargeId, intentId } = await paidBooking(10_000);
+    await deps.provider.dashboardRefund(intentId, 1_000);
+    const fee = vi.spyOn(deps.provider, 'refundFeeReturned').mockRejectedValueOnce(new Error('unavailable'));
+    try {
+      await expect(refund(bookingId, chargeId, 2_000)).rejects.toMatchObject({ code: 'CONFLICT' });
+      expect(await deps.provider.listRefunds(intentId)).toHaveLength(1);
+      await refund(bookingId, chargeId, 2_000);
+      expect(await deps.provider.listRefunds(intentId)).toHaveLength(2);
+    } finally {
+      fee.mockRestore();
+    }
+  });
+
   it('any sequence of refunds, dashboard refunds and failures keeps the ledger equal to the provider after every step', async () => {
     let seed = 4; // mulberry32, seeded so a failure can be replayed
     const rand = (n: number) => {
@@ -201,6 +215,7 @@ describe('platform fee returned on refunds (BE-4)', () => {
       read.mockRestore();
       warn.mockRestore();
     }
+    // Preserve the provider discrepancy for reconciliation until a correcting ledger entry is posted.
     expect(await ledgerFeeKept(bookingId)).toBe(-1);
   });
 

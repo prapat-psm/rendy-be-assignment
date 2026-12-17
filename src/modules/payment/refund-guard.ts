@@ -22,7 +22,13 @@ export async function syncRefundsBeforeRefund(deps: Deps, input: { bookingId: st
   const live = refunds.filter((r) => r.status === 'succeeded' || r.status === 'pending');
   for (const refund of live) {
     if (await isRefundBooked(deps.pool, refund.id)) continue;
-    const fee = await providerFeeReturned(deps, refund);
+    let fee;
+    try {
+      fee = await providerFeeReturned(deps, refund);
+    } catch {
+      // No new refund has been issued yet. The caller can safely retry after the provider recovers.
+      throw new LedgerBehindProvider(input.intentId);
+    }
     await withTransaction(deps.pool, (tx) => applyRefund(tx, deps, refund, refund.created, fee));
   }
   const money = await loadBookingMoney(deps.pool, input.bookingId);

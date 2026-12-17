@@ -1,4 +1,6 @@
 import { syncPendingDeposits } from './deposit-sync';
+import type { PaymentIntent, Refund } from '../../infra/provider/types';
+import { isOutsideRefund } from './refund-origin';
 import type { Deps } from '../../app/deps';
 import type { BusMessage } from '../../infra/outbox/bus';
 import { withTransaction } from '../../infra/db/pool';
@@ -119,6 +121,14 @@ export async function settleBooking(deps: Deps, ctx: Ctx, input: { bookingId: st
   return result;
 }
 
+async function classifyRelease(deps: Deps, pi: PaymentIntent, refund: Refund): Promise<'remainder' | 'real' | 'ambiguous'> {
+  if (refund.amount > pi.amountReceived) return 'remainder';
+  const fee = await providerFeeReturned(deps, refund);
+  if (fee === undefined) return 'ambiguous';
+  if (fee > 0) return 'real';
+  return (pi.applicationFeeAmount ?? 0) * refund.amount >= pi.amountReceived ? 'remainder' : 'ambiguous';
+}
+
 async function executeStep(deps: Deps, settlementId: string, bookingId: string, step: SettlementStep): Promise<void> {
   switch (step.type) {
     case 'CAPTURE_HOLD': {
@@ -133,16 +143,19 @@ async function executeStep(deps: Deps, settlementId: string, bookingId: string, 
         // we know it came from this capture. A failure here is not the settlement's: the webhook still classifies it.
         try {
           const refunds = await deps.provider.listRefunds(pi.id);
-          const released = pi.amount - pi.amountReceived;
-          if (released <= pi.amountReceived) {
-            // An account may omit the remainder entirely. Verify a possible dashboard refund before tagging it.
-            const candidates = refunds.filter((r) => r.amount === released && (r.status === 'succeeded' || r.status === 'pending'));
-            if (candidates.length === 1) {
-              const fee = await providerFeeReturned(deps, candidates[0]!);
-              if (fee !== 0 || (pi.applicationFeeAmount ?? 0) * released < pi.amountReceived) return;
+          const candidates = refunds.filter((r) => r.paymentIntentId === pi.id && r.amount === pi.amount - pi.amountReceived
+            && isOutsideRefund(r.metadata) && (r.status === 'succeeded' || r.status === 'pending'));
+          if (candidates.length !== 1) {
+            logger.warn('unexpected hold remainder candidate count', { intentId: pi.id, count: candidates.length });
+          } else {
+            const candidate = candidates[0]!;
+            const kind = await classifyRelease(deps, pi, candidate);
+            if (kind === 'remainder') {
+              await withTransaction(deps.pool, (tx) => recordHoldRemainderFromProvider(tx, pi, candidate, deps.clock.seconds()));
+            } else {
+              logger.warn('outside refund requires webhook reconciliation', { intentId: pi.id, refundId: candidate.id, kind });
             }
           }
-          await withTransaction(deps.pool, (tx) => recordHoldRemainderFromProvider(tx, pi, refunds, deps.clock.seconds()));
         } catch (err) {
           logger.error('could not record the hold remainder after capture; its webhook falls back to the amount-and-time rule', { intentId: pi.id, error: String(err) });
         }
