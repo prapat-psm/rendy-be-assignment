@@ -1,5 +1,5 @@
 import type { Deps } from '../../app/deps';
-import { withTransaction } from '../../infra/db/pool';
+import { withTransaction, type PoolClient } from '../../infra/db/pool';
 import { enqueue } from '../../infra/outbox/outbox';
 import { badRequest, conflict, forbidden, notFound } from '../../shared/errors';
 import { newId } from '../../shared/ids';
@@ -115,4 +115,11 @@ export async function bookingWithPhase(db: Deps['pool'], bookingId: string): Pro
   if (!booking) return null;
   const activities = await repo.listActivities(db, bookingId);
   return { ...booking, phase: bookingPhase(activities.map((a) => a.type)) };
+}
+
+/** Read the phase after acquiring the same lock used for booking changes. */
+export async function lockBookingAndPhase(tx: PoolClient, bookingId: string): Promise<BookingPhase> {
+  if (!(await repo.lockBooking(tx, bookingId))) return notFound('Booking not found');
+  const activities = await repo.listActivities(tx, bookingId);
+  return bookingPhase(activities.map((activity) => activity.type));
 }

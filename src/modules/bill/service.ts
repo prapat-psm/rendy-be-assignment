@@ -4,9 +4,9 @@ import { enqueue } from '../../infra/outbox/outbox';
 import { badRequest, conflict, forbidden, notFound } from '../../shared/errors';
 import { Topic } from '../../shared/events';
 import { assertSatang } from '../../shared/money';
-import { bookingWithPhase, roleOf, type Ctx } from '../booking/service';
+import { bookingWithPhase, lockBookingAndPhase, roleOf, type Ctx } from '../booking/service';
 import { computeBill, LENDER_ENTRY_RULES } from './bill';
-import { insertEntry, listEntries } from './repository';
+import { insertEntry, listEntries, isBillClosed } from './repository';
 import type { Bill, BillEntry, BillEntryKind } from './types';
 
 /** Phases in which the lender can still charge for the rental (damage is found on return). */
@@ -14,7 +14,8 @@ const BILLABLE_PHASES = ['accepted', 'in_rental', 'returned'];
 
 /**
  * The lender adds a charge (DAMAGE) or a correction (ADJUSTMENT, either sign) to the bill. Payment collects the bill
- * when the lender settles the booking; once the booking is settled the bill is locked.
+ * when the lender settles the booking. Once payment starts pricing the settlement the bill is closed (bill_closures):
+ * it can still go down (payment refunds the difference), but not up.
  */
 export async function addBillEntry(
   deps: Deps,
@@ -29,10 +30,19 @@ export async function addBillEntry(
   const booking = await bookingWithPhase(deps.pool, input.bookingId);
   if (!booking) return notFound('Booking not found');
   if (roleOf(booking, ctx.userId) !== 'LENDER') forbidden('Only the lender can change the bill');
-  if (booking.settlementStatus === 'SETTLED') conflict('The bill is locked: the booking is settled');
-  if (!BILLABLE_PHASES.includes(booking.phase)) conflict(`The bill cannot change in phase ${booking.phase}`);
 
   return withTransaction(deps.pool, async (tx) => {
+    // Decide under the booking row lock, on the bill as it is now. A settlement closes the bill under the same lock
+    // (closeLockedBill), so this entry is either committed before payment reads charges_total, or sees the closure here.
+    const phase = await lockBookingAndPhase(tx, booking.id);
+    if (await isBillClosed(tx, booking.id)) {
+      // Payment has priced (or is pricing) the settlement. A charge now would never be collected; a correction
+      // downwards is refunded when payment squares the settlement up (payment.square-up-on-bill-change).
+      if (input.amount > 0) conflict('The bill is closed: the booking is being settled or is settled (if the last Settle failed, settle again). You can only lower it now');
+    } else {
+      if (!BILLABLE_PHASES.includes(phase)) conflict(`The bill cannot change in phase ${phase}`);
+    }
+
     const at = deps.clock.now();
     const entry = await insertEntry(tx, { bookingId: booking.id, kind: input.kind, amount: input.amount, note: input.note ?? null, createdBy: ctx.userId, at });
     const bill = computeBill(booking.id, await listEntries(tx, booking.id));

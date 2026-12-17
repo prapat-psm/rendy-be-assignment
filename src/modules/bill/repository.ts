@@ -1,4 +1,4 @@
-import type { Queryable } from '../../infra/db/pool';
+import type { PoolClient, Queryable } from '../../infra/db/pool';
 import type { Satang } from '../../shared/money';
 import type { BillEntry, BillEntryKind } from './types';
 
@@ -24,6 +24,24 @@ export async function listEntries(db: Queryable, bookingId: string): Promise<Bil
 export async function chargesTotalOf(db: Queryable, bookingId: string): Promise<Satang | null> {
   const { rows } = await db.query<{ charges_total: number }>('SELECT charges_total FROM bill_summary WHERE booking_id = $1', [bookingId]);
   return rows[0] ? Number(rows[0].charges_total) : null;
+}
+
+export async function isBillClosed(tx: PoolClient, bookingId: string): Promise<boolean> {
+  const { rows } = await tx.query('SELECT 1 FROM bill_closures WHERE booking_id = $1', [bookingId]);
+  return rows.length > 0;
+}
+
+/**
+ * Payment is about to price a settlement: no more charges on this bill. Closes it (once; a retried settlement finds it
+ * closed) and returns charges_total read after the lock, so it includes every entry committed before the closure.
+ */
+export async function closeLockedBill(tx: PoolClient, input: { bookingId: string; settlementId: string; at: Date }): Promise<{ chargesTotal: Satang }> {
+  const chargesTotal = (await chargesTotalOf(tx, input.bookingId)) ?? 0;
+  await tx.query(
+    `INSERT INTO bill_closures (booking_id, settlement_id, priced_total, closed_at) VALUES ($1, $2, $3, $4) ON CONFLICT (booking_id) DO NOTHING`,
+    [input.bookingId, input.settlementId, chargesTotal, input.at],
+  );
+  return { chargesTotal };
 }
 
 const toEntry = (r: Row): BillEntry => ({

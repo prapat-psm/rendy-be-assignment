@@ -86,6 +86,15 @@ export async function overlappingBookings(db: Queryable, listingId: string, star
   return rows.map((r) => r.id);
 }
 
+/**
+ * Takes the booking row FOR UPDATE inside `tx` and returns it, or null if there is no such booking. The lock every
+ * change to a booking goes through; concurrent changes to the same booking queue here.
+ */
+export async function lockBooking(tx: Queryable, id: string): Promise<Booking | null> {
+  const { rows } = await tx.query<BookingRow>(`${SELECT_BOOKING} WHERE id = $1 FOR UPDATE`, [id]);
+  return rows[0] ? toBooking(rows[0]) : null;
+}
+
 export async function markSettled(db: Queryable, bookingId: string, settlementId: string, at: Date): Promise<void> {
   await db.query(`UPDATE bookings SET settlement_status = 'SETTLED', settlement_id = $2, settled_at = $3 WHERE id = $1`, [bookingId, settlementId, at]);
 }
