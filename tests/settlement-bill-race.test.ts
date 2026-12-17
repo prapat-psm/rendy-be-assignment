@@ -276,14 +276,52 @@ describe('review follow-ups', () => {
 
   it('refunds a bill lowered while the settlement is still finishing, without waiting for the hourly job', async () => {
     const bookingId = await settledWithDamage();
-    // The moment between the settlement's last read of the bill and its outcome being written.
-    await deps.pool.query(`UPDATE settlements SET status = 'EXECUTING' WHERE booking_id = $1`, [bookingId]);
-    await lower(bookingId, 10_000);
-    await drainOutbox(deps);
-    await deps.bus.deliver(deps);
-    await deps.pool.query(`UPDATE settlements SET status = 'COMPLETED' WHERE booking_id = $1`, [bookingId]);
+    // The moment between the settlement's last read of the bill and its outcome being written: the settlement is
+    // EXECUTING and holds the money lock.
+    const settling = await deps.pool.connect();
+    try {
+      await settling.query('SELECT pg_advisory_lock(hashtext($1))', [`money:${bookingId}`]);
+      await deps.pool.query(`UPDATE settlements SET status = 'EXECUTING' WHERE booking_id = $1`, [bookingId]);
+      await lower(bookingId, 10_000);
+      await drainOutbox(deps);
+      expect((await deps.bus.deliver(deps)).failed).toBeGreaterThan(0);
+      await deps.pool.query(`UPDATE settlements SET status = 'COMPLETED' WHERE booking_id = $1`, [bookingId]);
+    } finally {
+      await settling.query('SELECT pg_advisory_unlock(hashtext($1))', [`money:${bookingId}`]);
+      settling.release();
+    }
     // The message was not acknowledged while the settlement was running; the bus delivers it again.
     await runWorkers(deps);
     expect((await getPaymentSummary(deps, renter, { bookingId })).refunded).toBe(10_000);
+  });
+
+  it('acknowledges a bill change on a settlement left EXECUTING by a crash, instead of retrying forever', async () => {
+    const bookingId = await settledWithDamage();
+    // The process died during the provider calls: EXECUTING, and nobody holds the money lock.
+    await deps.pool.query(`UPDATE settlements SET status = 'EXECUTING' WHERE booking_id = $1`, [bookingId]);
+    await lower(bookingId, 10_000);
+    await drainOutbox(deps);
+    expect(await deps.bus.deliver(deps)).toEqual({ delivered: expect.any(Number), failed: 0 });
+    expect(deps.bus.pending()).toBe(0);
+  });
+
+  it('never bills a pre-BE-5 lost entry as a side effect of another reconcile, and keeps it in review', async () => {
+    const { bookingId } = await returnedBooking(deps, terms);
+    await settleBooking(deps, lender, { bookingId });
+    await settleDown();
+    await deps.pool.query(`UPDATE settlements SET outcome = outcome - 'chargesTotal' WHERE booking_id = $1`, [bookingId]);
+    await deps.pool.query(
+      `INSERT INTO bill_entries (booking_id, kind, amount, note, created_by, created_at) VALUES ($1, 'DAMAGE', 20000, 'lost entry', $2, now())`,
+      [bookingId, lender.userId],
+    );
+    // Something else squares this settlement up: the lender lowers the bill a little.
+    await lower(bookingId, 1_000);
+    await runWorkers(deps);
+    await deliverWebhooks(deps);
+    await runScheduledJobs(deps);
+
+    const summary = await getPaymentSummary(deps, renter, { bookingId });
+    expect([summary.settlement?.status, summary.balanceDue]).toEqual(['COMPLETED', 0]);
+    expect((await runScheduledJobs(deps)).legacyBillsToReview).toContainEqual({ bookingId, pricedTotal: 25_000, chargesTotal: 44_000 });
   });
 });
