@@ -3,7 +3,7 @@ import type { PoolClient, Queryable } from '../../infra/db/pool';
 import { logger } from '../../infra/logger';
 import type { PaymentIntent, Refund } from '../../infra/provider/types';
 import type { Satang } from '../../shared/money';
-import { bookingMoney, factsFromIntent, factsFromRefund, type BookingMoney, type LedgerEntry, type LedgerFact, type LedgerKind } from './ledger';
+import { bookingMoney, factsFromIntent, factsFromRefund, holdRemainderFact, isAmbiguousHoldRemainder, isHoldRemainderRefund, type BookingMoney, type LedgerEntry, type LedgerFact, type LedgerKind } from './ledger';
 import { isOutsideRefund } from './refund-origin';
 import { shouldApplyStatus, statusRank } from './status';
 
@@ -84,8 +84,9 @@ export async function lastLedgerId(db: Queryable, bookingId: string): Promise<nu
   return Number(rows[0]?.id ?? 0);
 }
 
+/** The ledger knows this Refund: as money returned, or as the provider's record of a released hold remainder. */
 export async function isRefundBooked(db: Queryable, refundId: string): Promise<boolean> {
-  const { rowCount } = await db.query(`SELECT 1 FROM ledger_entries WHERE kind = 'REFUND' AND object_id = $1`, [refundId]);
+  const { rowCount } = await db.query(`SELECT 1 FROM ledger_entries WHERE kind IN ('REFUND', 'HOLD_REMAINDER_REFUND') AND object_id = $1`, [refundId]);
   return (rowCount ?? 0) > 0;
 }
 
@@ -150,9 +151,32 @@ export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, ref
   const taken = entries.filter((e) => e.kind === 'PAYMENT' || e.kind === 'HOLD_CAPTURED');
   const captured = taken.reduce((s, e) => s + e.amount, 0);
   const fee = taken.reduce((s, e) => s + e.platformFee, 0);
+  // Known means booked either way, as isRefundBooked says. A refund already recorded as the hold remainder stays that:
+  // it never moved money, so a later status (failed, canceled) has nothing to reverse.
+  if (entries.some((e) => e.kind === 'HOLD_REMAINDER_REFUND' && e.objectId === refund.id)) {
+    return { status: 'applied', bookingId: charge.bookingId, inserted: [] };
+  }
   const recorded = entries.find((e) => e.kind === 'REFUND' && e.objectId === refund.id);
   const refundKnown = recorded !== undefined;
   if (captured === 0 && !refundKnown) return { status: 'capture_pending' };
+
+  // A released hold carries no fee. If an actual refund could also round to zero,
+  // keep it as money returned and let the outside-refund alert reach ops.
+  const distinguishable = captured < refund.amount || (providerFee === 0 && fee * refund.amount >= captured);
+  if (!refundKnown && distinguishable && isHoldRemainderRefund(refund, entries)) {
+    // Not money back to the renter: the released part of a partial capture, already in the ledger as HOLD_RELEASED.
+    // Settlement normally records it right after the capture; reaching here means this is a guess from amount and time.
+    const inserted = await recordFacts(tx, charge, [holdRemainderFact(refund)], new Date(at * 1000));
+    if (inserted.length) {
+      // Logged so a wrong match (a dashboard refund of the same amount) can be found and corrected later.
+      logger.warn('refund recorded as the uncaptured remainder of a hold', { refundId: refund.id, bookingId: charge.bookingId, intentId: refund.paymentIntentId, amount: refund.amount, created: refund.created });
+      if (isAmbiguousHoldRemainder(refund, entries)) {
+        // A dashboard refund could look exactly like this one: ops checks it rather than money going missing quietly.
+        await recordOutsideRefund(tx, deps, charge.bookingId, refund);
+      }
+    }
+    return { status: 'applied', bookingId: charge.bookingId, inserted };
+  }
 
   // Refunds already live on the charge, this one excluded: recorded and not reversed.
   const reversed = new Set(entries.filter((e) => e.kind === 'REFUND_REVERSED').map((e) => e.objectId));
@@ -183,13 +207,7 @@ export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, ref
   if (providerFee !== undefined) facts = facts.map((f) => (f.kind === 'REFUND' ? { ...f, platformFee: providerFee } : f));
   const inserted = await recordFacts(tx, charge, facts, new Date(at * 1000));
 
-  if (inserted.some((f) => f.kind === 'REFUND') && isOutsideRefund(refund.metadata)) {
-    await tx.query(
-      `INSERT INTO outside_refunds (refund_id, booking_id, intent_id, amount, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
-      [refund.id, charge.bookingId, refund.paymentIntentId, refund.amount, deps.clock.now()],
-    );
-    logger.warn('refund made outside the app', { refundId: refund.id, bookingId: charge.bookingId, amount: refund.amount });
-  }
+  if (inserted.some((f) => f.kind === 'REFUND') && isOutsideRefund(refund.metadata)) await recordOutsideRefund(tx, deps, charge.bookingId, refund);
   return { status: 'applied', bookingId: charge.bookingId, inserted };
 }
 
@@ -214,4 +232,28 @@ export async function providerFeeReturned(deps: Pick<Deps, 'provider'>, refund: 
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Ops reviews refunds made outside the app. */
+async function recordOutsideRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, bookingId: string, refund: Refund): Promise<void> {
+  await tx.query(
+    `INSERT INTO outside_refunds (refund_id, booking_id, intent_id, amount, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+    [refund.id, bookingId, refund.paymentIntentId, refund.amount, deps.clock.now()],
+  );
+  logger.warn('refund made outside the app', { refundId: refund.id, bookingId, amount: refund.amount });
+}
+
+/**
+ * Right after our own partial capture: the provider has just created its Refund for the uncaptured rest of the hold.
+ * Record it from the provider's list, so it never depends on the amount-and-time guess when its webhook arrives.
+ * Only a live Refund with none of our metadata and exactly the released amount qualifies, and only if there is one.
+ */
+export async function recordHoldRemainderFromProvider(tx: PoolClient, pi: PaymentIntent, remainder: Refund, at: number): Promise<LedgerFact[]> {
+  const charge = await lockChargeByIntent(tx, pi.id);
+  if (!charge) return [];
+  const entries = await intentLedger(tx, pi.id);
+  // One remainder per hold, and never re-label a refund already booked as money.
+  if (entries.some((e) => e.kind === 'HOLD_REMAINDER_REFUND' && e.objectId !== remainder.id)) return [];
+  if (entries.some((e) => e.kind === 'REFUND' && e.objectId === remainder.id)) return [];
+  return recordFacts(tx, charge, [holdRemainderFact(remainder)], new Date(at * 1000));
 }

@@ -1,3 +1,5 @@
+import type { PaymentIntent, Refund } from '../../infra/provider/types';
+import { isOutsideRefund } from './refund-origin';
 import type { Deps } from '../../app/deps';
 import { withTransaction } from '../../infra/db/pool';
 import { logger } from '../../infra/logger';
@@ -9,7 +11,7 @@ import type { Satang } from '../../shared/money';
 import { chargesTotalOf } from '../bill/repository';
 import { bookingWithPhase, type Ctx } from '../booking/service';
 import { platformFee } from './fees';
-import { applyPaymentIntent, applyRefund, chargesOf, lastLedgerId, loadBookingMoney, providerFeeReturned } from './ledger.repository';
+import { applyPaymentIntent, applyRefund, chargesOf, lastLedgerId, loadBookingMoney, providerFeeReturned, recordHoldRemainderFromProvider } from './ledger.repository';
 import { withMoneyLock } from './money-lock';
 import { syncRefundsBeforeRefund } from './refund-guard';
 import { planSettlement, type SettlementPlan, type SettlementStep } from './settlement-plan';
@@ -105,6 +107,13 @@ export async function settleBooking(deps: Deps, ctx: Ctx, input: { bookingId: st
   return result;
 }
 
+async function classifyRelease(deps: Deps, pi: PaymentIntent, refund: Refund): Promise<'remainder' | 'real' | 'ambiguous'> {
+  if (refund.amount > pi.amountReceived) return 'remainder';
+  const fee = await deps.provider.refundFeeReturned(refund.id);
+  if (fee > 0) return 'real';
+  return (pi.applicationFeeAmount ?? 0) * refund.amount >= pi.amountReceived ? 'remainder' : 'ambiguous';
+}
+
 async function executeStep(deps: Deps, settlementId: string, bookingId: string, step: SettlementStep): Promise<void> {
   switch (step.type) {
     case 'CAPTURE_HOLD': {
@@ -114,6 +123,28 @@ async function executeStep(deps: Deps, settlementId: string, bookingId: string, 
         applicationFeeAmount: platformFee(step.amount, deps.config.platformFeeBps),
       });
       await withTransaction(deps.pool, (tx) => applyPaymentIntent(tx, pi, deps.clock.seconds()));
+      if (pi.amountReceived < pi.amount) {
+        // BE-3: the provider answers a partial capture with its own Refund for the rest of the hold. Record it now, while
+        // we know it came from this capture. A failure here is not the settlement's: the webhook still classifies it.
+        try {
+          const refunds = await deps.provider.listRefunds(pi.id);
+          const candidates = refunds.filter((r) => r.paymentIntentId === pi.id && r.amount === pi.amount - pi.amountReceived
+            && isOutsideRefund(r.metadata) && (r.status === 'succeeded' || r.status === 'pending'));
+          if (candidates.length !== 1) {
+            logger.warn('unexpected hold remainder candidate count', { intentId: pi.id, count: candidates.length });
+          } else {
+            const candidate = candidates[0]!;
+            const kind = await classifyRelease(deps, pi, candidate);
+            if (kind === 'remainder') {
+              await withTransaction(deps.pool, (tx) => recordHoldRemainderFromProvider(tx, pi, candidate, deps.clock.seconds()));
+            } else {
+              logger.warn('outside refund requires webhook reconciliation', { intentId: pi.id, refundId: candidate.id, kind });
+            }
+          }
+        } catch (err) {
+          logger.error('could not record the hold remainder after capture; its webhook falls back to the amount-and-time rule', { intentId: pi.id, error: String(err) });
+        }
+      }
       return;
     }
     case 'RELEASE_HOLD': {
