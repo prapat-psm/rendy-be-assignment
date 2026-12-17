@@ -139,6 +139,25 @@ describe('settlement identifies the remainder itself', () => {
     expect(await outsideRefunds(bookingId)).toEqual([30_000]);
   });
 
+  it('keeps a dashboard refund when it beats an equal-sized release webhook after a lookup failure', async () => {
+    const { bookingId, deposit } = await returnedBooking(deps, { pricePerDay: 20_000, deposit: 60_000 });
+    await chargeDamage(deps, bookingId, 30_000);
+    const original = deps.provider.listRefunds;
+    deps.provider.listRefunds = async () => { throw new Error('timeout'); };
+    try {
+      await settleBooking(deps, lender, { bookingId });
+    } finally {
+      deps.provider.listRefunds = original;
+    }
+    const real = await deps.provider.dashboardRefund(deposit!.intentId, 30_000);
+    await deliverWebhooks(deps, { order: 'reverse' });
+    const entries = await ledgerOf(deps.pool, bookingId);
+    expect(entries.filter((e) => e.kind === 'REFUND').map((e) => e.objectId)).toEqual([real.id]);
+    expect(entries.filter((e) => e.kind === 'HOLD_REMAINDER_REFUND')).toHaveLength(1);
+    const money = await syncRefundsBeforeRefund(deps, { bookingId, intentId: deposit!.intentId });
+    expect(money.charges.find((c) => c.intentId === deposit!.intentId)?.refundable).toBe(0);
+  });
+
   it('when settlement identified it, the same ambiguous case raises no alert', async () => {
     const { bookingId } = await returnedBooking(deps, { pricePerDay: 20_000, shippingFee: 5_000, deposit: 60_000 });
     await chargeDamage(deps, bookingId, 30_000);

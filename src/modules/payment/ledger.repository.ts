@@ -159,7 +159,10 @@ export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, ref
   const refundKnown = entries.some((e) => e.kind === 'REFUND' && e.objectId === refund.id);
   if (captured === 0 && !refundKnown) return { status: 'capture_pending' };
 
-  if (!refundKnown && isHoldRemainderRefund(refund, entries)) {
+  // A released hold carries no fee. If an actual refund could also round to zero,
+  // keep it as money returned and let the outside-refund alert reach ops.
+  const distinguishable = captured < refund.amount || (providerFee === 0 && fee * refund.amount >= captured);
+  if (!refundKnown && distinguishable && isHoldRemainderRefund(refund, entries)) {
     // Not money back to the renter: the released part of a partial capture, already in the ledger as HOLD_RELEASED.
     // Settlement normally records it right after the capture; reaching here means this is a guess from amount and time.
     const inserted = await recordFacts(tx, charge, [holdRemainderFact(refund)], new Date(at * 1000));
@@ -202,7 +205,10 @@ export async function recordHoldRemainderFromProvider(tx: PoolClient, pi: Paymen
   const candidates = refunds.filter(
     (r) => r.paymentIntentId === pi.id && r.amount === rest && isOutsideRefund(r.metadata) && (r.status === 'succeeded' || r.status === 'pending'),
   );
-  if (candidates.length !== 1) return [];
+  if (candidates.length !== 1) {
+    logger.warn('unexpected hold remainder candidate count', { intentId: pi.id, count: candidates.length });
+    return [];
+  }
   const charge = await lockChargeByIntent(tx, pi.id);
   if (!charge) return [];
   const entries = await intentLedger(tx, pi.id);

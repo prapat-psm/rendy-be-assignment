@@ -119,6 +119,15 @@ async function executeStep(deps: Deps, settlementId: string, bookingId: string, 
         // we know it came from this capture. A failure here is not the settlement's: the webhook still classifies it.
         try {
           const refunds = await deps.provider.listRefunds(pi.id);
+          const released = pi.amount - pi.amountReceived;
+          if (released <= pi.amountReceived) {
+            // An account may omit the remainder entirely. Verify a possible dashboard refund before tagging it.
+            const candidates = refunds.filter((r) => r.amount === released && (r.status === 'succeeded' || r.status === 'pending'));
+            if (candidates.length === 1) {
+              const fee = await deps.provider.refundFeeReturned(candidates[0]!.id);
+              if (fee !== 0 || (pi.applicationFeeAmount ?? 0) * released < pi.amountReceived) return;
+            }
+          }
           await withTransaction(deps.pool, (tx) => recordHoldRemainderFromProvider(tx, pi, refunds, deps.clock.seconds()));
         } catch (err) {
           logger.error('could not record the hold remainder after capture; its webhook falls back to the amount-and-time rule', { intentId: pi.id, error: String(err) });
