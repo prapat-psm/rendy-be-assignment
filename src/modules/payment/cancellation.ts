@@ -2,25 +2,24 @@ import type { Deps } from '../../app/deps';
 import { withTransaction } from '../../infra/db/pool';
 import { logger } from '../../infra/logger';
 import type { BusMessage } from '../../infra/outbox/bus';
-import type { BookingEventPayload } from '../../shared/events';
-import { Topic, type LateRentPaymentPayload } from '../../shared/events';
+import { Topic, type BookingEventPayload, type LateRentPaymentPayload } from '../../shared/events';
+import { syncPendingDeposits } from './deposit-sync';
 import { withMoneyLock } from './money-lock';
 import { syncRefundsBeforeRefund } from './refund-guard';
-import { applyRefund, applyPaymentIntent, chargesOf } from './ledger.repository';
+import { applyRefund, applyPaymentIntent, providerFeeReturned } from './ledger.repository';
 
 const CONSUMER = 'payment.release-holds-on-cancel';
 
 /**
- * A cancelled booking keeps no deposit: every hold still on the renter's card is released. Rent paid before the cancel
- * stays with the lender, who refunds it (`refundRenter`). Rent that lands after the cancel is refunded automatically by
- * `refundLateRent` and the hourly `sweepLateRentRefunds`.
+ * A cancelled booking keeps no deposit: every hold still on the renter's card is released. Rent recorded after
+ * cancellation is handled separately by refundLateRent.
  */
 export async function releaseHoldsOnCancel(deps: Deps, message: BusMessage): Promise<void> {
   const { bookingId } = message.payload as BookingEventPayload;
   const seen = await deps.pool.query('SELECT 1 FROM processed_messages WHERE consumer = $1 AND message_id = $2', [CONSUMER, message.id]);
   if (seen.rowCount) return;
 
-  for (const charge of await chargesOf(deps.pool, bookingId)) {
+  for (const charge of await syncPendingDeposits(deps, bookingId)) {
     if (charge.purpose !== 'DEPOSIT' || charge.status !== 'requires_capture') continue;
     const pi = await deps.provider.cancelPaymentIntent({ intentId: charge.intentId });
     await withTransaction(deps.pool, (tx) => applyPaymentIntent(tx, pi, deps.clock.seconds()));
@@ -44,7 +43,8 @@ async function refundLateRentNow(deps: Deps, input: LateRentPaymentPayload): Pro
     const amount = money.charges.find((charge) => charge.intentId === input.intentId)?.refundable ?? 0;
     if (!amount) return 'done' as const;
     const refund = await deps.provider.createRefund({ intentId: input.intentId, amount, metadata: { lendlotRequestedBy: 'system:booking-cancelled' } });
-    await withTransaction(deps.pool, (tx) => applyRefund(tx, deps, refund, refund.created));
+    const fee = await providerFeeReturned(deps, refund, { fallback: true });
+    await withTransaction(deps.pool, (tx) => applyRefund(tx, deps, refund, refund.created, fee));
     return 'done' as const;
   });
   return result ?? 'busy';

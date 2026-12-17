@@ -1,7 +1,9 @@
+import { sweepLateRentRefunds } from '../modules/payment/cancellation';
+import { refreshProcessingCharges } from '../modules/payment/deposit-sync';
 import { claimUnpublished } from '../infra/outbox/outbox';
 import { logger } from '../infra/logger';
-import { sweepLateRentRefunds } from '../modules/payment/cancellation';
-import { reconcileSettledBookings } from '../modules/payment/settlement.service';
+import { catchUpSettlements } from '../modules/booking/settlement-reaction';
+import { legacyBillsToReview, reconcileSettledBookings, stuckSettlements } from '../modules/payment/settlement.service';
 import type { Deps } from './deps';
 
 /** Publishes every unpublished outbox row to the bus. Returns how many were published. */
@@ -27,9 +29,23 @@ export async function runWorkers(deps: Deps, opts: { maxRounds?: number } = {}):
 }
 
 /** The hourly jobs. */
-export async function runScheduledJobs(deps: Deps): Promise<{ reconciled: number; errors: number }> {
+export async function runScheduledJobs(deps: Deps): Promise<{
+  reconciled: number;
+  skipped: number;
+  settlementsCaughtUp: number;
+  errors: number;
+  legacyBillsToReview: Awaited<ReturnType<typeof legacyBillsToReview>>;
+  stuckSettlements: Awaited<ReturnType<typeof stuckSettlements>>;
+}> {
+  const refreshErrors = await refreshProcessingCharges(deps);
   const result = await reconcileSettledBookings(deps);
   if (result.errors) logger.warn('scheduled reconcile had errors', result);
+  const caughtUp = await catchUpSettlements(deps);
+  if (caughtUp.errors) logger.warn('settlement catch-up had errors', caughtUp);
+  const legacy = await legacyBillsToReview(deps.pool);
+  if (legacy.length) logger.warn('settled bookings with bill entries that were never collected; review before charging', { count: legacy.length });
+  const stuck = await stuckSettlements(deps);
+  if (stuck.length) logger.error('settlements stuck in EXECUTING or FAILED; the lender must settle again', { count: stuck.length });
   const lateRent = await sweepLateRentRefunds(deps);
-  return { reconciled: result.checked, errors: result.errors + lateRent.errors };
+  return { reconciled: result.checked, skipped: result.skipped, settlementsCaughtUp: caughtUp.applied, errors: lateRent.errors + refreshErrors + result.errors + caughtUp.errors, legacyBillsToReview: legacy, stuckSettlements: stuck };
 }

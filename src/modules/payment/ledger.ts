@@ -1,5 +1,6 @@
 import type { Satang } from '../../shared/money';
 import { proportionalFee } from './fees';
+import { isOutsideRefund } from './refund-origin';
 
 /**
  * Money facts. Each is something that happened at the provider, recorded once, never edited. Uniqueness is
@@ -12,7 +13,8 @@ export type LedgerKind =
   | 'HOLD_CAPTURED' //    part or all of a hold taken as payment
   | 'HOLD_RELEASED' //    part or all of a hold let go
   | 'REFUND' //           money returned to the renter
-  | 'REFUND_REVERSED'; // a refund that later failed or was cancelled
+  | 'REFUND_REVERSED' // a refund that later failed or was cancelled
+  | 'HOLD_REMAINDER_REFUND'; // the provider's own Refund object for the uncaptured part of a hold: no money, HOLD_RELEASED has it
 
 export type LedgerFact = {
   kind: LedgerKind;
@@ -61,18 +63,95 @@ export function factsFromIntent(pi: IntentSnapshot, opts: { holdKnown: boolean }
   }
 }
 
-export type RefundSnapshot = { id: string; paymentIntentId: string; status: string; amount: Satang };
+export type RefundSnapshot = { id: string; paymentIntentId: string; status: string; amount: Satang; metadata?: Record<string, string> | null; created?: number };
 
-/** Facts proven by a Refund, given what was captured on its PaymentIntent and the platform fee taken on it. */
-export function factsFromRefund(refund: RefundSnapshot, charge: { captured: Satang; fee: Satang }, opts: { refundKnown: boolean }): LedgerFact[] {
+/**
+ * How far apart (seconds) the capture and the provider's remainder Refund may be, either way. The provider creates the
+ * remainder in the capture call itself (its webhook is what comes ~71 s later). Our record of the capture is the
+ * provider's event time or our clock right after the API call returns, so a few seconds either side; 60 s leaves room
+ * for a slow call while keeping a hand-made dashboard refund of the same amount unlikely to fall inside.
+ */
+export const HOLD_REMAINDER_WINDOW_SECONDS = 60;
+
+/**
+ * Is this Refund the provider's own record of the uncaptured part of a partly captured hold?
+ *
+ * With some account configurations the provider answers a partial capture with a Refund object for the rest of the
+ * hold, without our metadata. That money never left the renter's card; the ledger already has it as HOLD_RELEASED
+ * (from the captured PaymentIntent). Booking it as a REFUND counts it twice: net paid goes down by the released amount,
+ * the settlement sees a balance due, and ops gets an outside-refund alert.
+ *
+ * It is recognised by what only that object has together: no metadata of ours, on a hold whose capture the ledger
+ * knows, for exactly the released amount, created at the capture (a dashboard refund of the same amount days later is
+ * still an outside refund), still live (not failed or cancelled), and only one per hold.
+ *
+ * Known limitation: a dashboard refund of exactly the released amount within the window is taken for the remainder.
+ * That needs captured >= released and a refund within a minute of settlement; each match is logged with a warning.
+ */
+export function isHoldRemainderRefund(refund: RefundSnapshot, intentEntries: readonly LedgerEntry[]): boolean {
+  if (!isOutsideRefund(refund.metadata)) return false;
+  if (refund.status !== 'succeeded' && refund.status !== 'pending') return false;
+  const of = (kind: LedgerKind) => intentEntries.filter((e) => e.kind === kind && e.intentId === refund.paymentIntentId);
+  const captured = of('HOLD_CAPTURED')[0];
+  const released = of('HOLD_RELEASED')[0];
+  if (!captured || !released || of('HOLD_PLACED').length === 0) return false;
+  if (refund.amount !== released.amount) return false;
+  if (of('HOLD_REMAINDER_REFUND').some((e) => e.objectId !== refund.id)) return false;
+  if (refund.created === undefined) return false;
+  const capturedAt = Math.floor(captured.occurredAt.getTime() / 1000);
+  return Math.abs(refund.created - capturedAt) <= HOLD_REMAINDER_WINDOW_SECONDS;
+}
+
+/**
+ * When the remainder rule could also match a dashboard refund: one of the same amount needs captured >= released (a
+ * refund cannot exceed what was captured). Only the webhook fallback guesses; settlement records the remainder from the
+ * provider right after its own capture.
+ */
+export function isAmbiguousHoldRemainder(refund: RefundSnapshot, intentEntries: readonly LedgerEntry[]): boolean {
+  const captured = intentEntries.filter((e) => e.kind === 'HOLD_CAPTURED' && e.intentId === refund.paymentIntentId).reduce((s, e) => s + e.amount, 0);
+  return captured >= refund.amount;
+}
+
+/** The fact recorded for a hold remainder Refund: it marks the Refund as known and moves no money. */
+export function holdRemainderFact(refund: RefundSnapshot): LedgerFact {
+  return { kind: 'HOLD_REMAINDER_REFUND', objectId: refund.id, intentId: refund.paymentIntentId, amount: refund.amount, platformFee: 0 };
+}
+
+/**
+ * The charge a refund is on: what was captured and the fee taken, plus the refunds already live on it (recorded, not
+ * reversed, this one excluded) and the fee they returned.
+ */
+export type RefundCharge = { captured: Satang; fee: Satang; refundedSoFar?: Satang; feeReturnedSoFar?: Satang };
+
+/**
+ * The fee the provider returns with a refund: a proportional share rounded down, except that the refund that fully
+ * refunds the charge returns whatever fee remains.
+ */
+export function feeReturnedByRefund(charge: RefundCharge, amount: Satang): Satang {
+  const refundedSoFar = charge.refundedSoFar ?? 0;
+  const feeReturnedSoFar = charge.feeReturnedSoFar ?? 0;
+  // Never negative. feeReturnedSoFar > fee means the ledger is already inconsistent; applyRefund logs that.
+  if (charge.captured > 0 && refundedSoFar + amount >= charge.captured) return Math.max(0, charge.fee - feeReturnedSoFar);
+  return proportionalFee(charge.fee, charge.captured, amount);
+}
+
+/**
+ * Facts proven by a Refund, given the charge it is on. A reversal takes back exactly the fee the refund returned
+ * (`returnedFee`, from its REFUND entry): that is what the provider takes back when a refund fails.
+ */
+export function factsFromRefund(
+  refund: RefundSnapshot,
+  charge: RefundCharge,
+  opts: { refundKnown: boolean; returnedFee?: Satang },
+): LedgerFact[] {
   const base = { objectId: refund.id, intentId: refund.paymentIntentId };
-  const feeBack = proportionalFee(charge.fee, charge.captured, refund.amount);
+  const feeBack = feeReturnedByRefund(charge, refund.amount);
   if (refund.status === 'succeeded' || refund.status === 'pending') {
     // The provider takes the money back from the lender when the refund is created; pending counts, and is reversed if it fails.
     return refund.amount > 0 ? [{ ...base, kind: 'REFUND', amount: refund.amount, platformFee: feeBack }] : [];
   }
   if ((refund.status === 'failed' || refund.status === 'canceled') && opts.refundKnown) {
-    return [{ ...base, kind: 'REFUND_REVERSED', amount: refund.amount, platformFee: feeBack }];
+    return [{ ...base, kind: 'REFUND_REVERSED', amount: refund.amount, platformFee: opts.returnedFee ?? feeBack }];
   }
   return [];
 }

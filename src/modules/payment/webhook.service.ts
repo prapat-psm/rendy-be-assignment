@@ -2,8 +2,7 @@ import type { Deps } from '../../app/deps';
 import { withTransaction } from '../../infra/db/pool';
 import { logger } from '../../infra/logger';
 import type { ProviderEvent } from '../../infra/provider/types';
-import { applyPaymentIntent, applyRefund, isRefundBooked } from './ledger.repository';
-import { isOutsideRefund } from './refund-origin';
+import { applyPaymentIntent, applyRefund, isRefundBooked, providerFeeReturned } from './ledger.repository';
 import { reconcileAfterSettlement } from './settlement.service';
 
 /** The event cannot be applied yet; answer with an error so the provider sends it again. */
@@ -22,11 +21,10 @@ export type WebhookOutcome = 'processed' | 'duplicate' | 'ignored';
  */
 export async function processProviderEvent(deps: Deps, event: ProviderEvent): Promise<WebhookOutcome> {
   const object = event.data.object;
-  // A refund made outside the app carries the fee the provider returned; that is a network call, so it is read before the transaction.
-  const outsideFee =
-    object.object === 'refund' && isOutsideRefund(object.metadata) && !(await isRefundBooked(deps.pool, object.id))
-      ? await deps.provider.refundFeeReturned(object.id)
-      : undefined;
+  // The fee the provider returned with a refund we have not recorded. A network call, so it is read before the transaction;
+  // if it fails, the webhook is answered with an error and sent again.
+  const providerFee =
+    object.object === 'refund' && !(await isRefundBooked(deps.pool, object.id)) ? await providerFeeReturned(deps, object) : undefined;
 
   let movedOn: string | null = null;
   const outcome = await withTransaction(deps.pool, async (tx): Promise<WebhookOutcome> => {
@@ -44,7 +42,7 @@ export async function processProviderEvent(deps: Deps, event: ProviderEvent): Pr
       return 'processed';
     }
 
-    const applied = await applyRefund(tx, deps, object, event.created, outsideFee);
+    const applied = await applyRefund(tx, deps, object, event.created, providerFee);
     switch (applied.status) {
       case 'applied':
         if (applied.inserted.length) movedOn = applied.bookingId;
