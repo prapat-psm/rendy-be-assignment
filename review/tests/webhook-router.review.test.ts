@@ -172,6 +172,10 @@ describe('BUG pinned: F9 float baht, fee rounded half up', () => {
     // should: ฿2.00
     expect(platformFeeBaht(20.05)).toBe(2.01);
   });
+  it('fee on ฿33.35 is ฿3.34', () => {
+    // should: ฿3.33
+    expect(platformFeeBaht(33.35)).toBe(3.34);
+  });
 });
 
 describe('BUG pinned: F10 wallet clamps hide debt', () => {

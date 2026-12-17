@@ -26,9 +26,9 @@ Severity scale: **Critical** means money can be paid out that we never received,
 
 ### 2. Critical: the lender is credited the amount we stored, not the amount the provider received, so deposits are paid out in full
 
-**Where:** `applyPaymentSuccess`, lines 37-44; `processWebhookEvent`, line 64; the event mapping at lines 139 and 143.
+**Where:** `applyPaymentSuccess`, lines 37-44; `processWebhookEvent`, line 64; the event mapping at lines 139 and 143 (line 143 reads only `obj.amount`, the amount we asked for; `amount_received` is never read).
 
-**What goes wrong:** `applyPaymentSuccess(transaction)` uses `transaction.amount`, the amount we asked for when we created the payment. The amount in the event (`obj.amount` / `amount_received`, converted at line 143) is computed and then never used. For a manual-capture deposit hold that is wrong in two ways:
+**What goes wrong:** `applyPaymentSuccess(transaction)` uses `transaction.amount`, the amount we asked for when we created the payment. The event's amount is not a fix either: line 143 reads only `obj.amount`, which on a PaymentIntent is the amount we asked for, not what was received; `amount_received` is never read, and the converted value is not used anyway. Switching `applyPaymentSuccess` to `webhookEvent.data.amount` would still credit ฿900 on a ฿300 capture. For a manual-capture deposit hold that is wrong in two ways:
 
 - Partial capture. Renter has a ฿1,000 hold, lender keeps ฿300 for damage. The provider sends `payment_intent.succeeded` with `amount_received = 30000`. We credit the lender ฿1,000 - ฿100 fee = ฿900, when the platform received ฿300 and should pay out ฿270. The lender can withdraw ฿630 of money that does not exist; the platform pays it from its own balance.
 - Credit at authorisation. Line 139 maps `charge.succeeded` to `payment_intent.succeeded`. On Stripe-shaped providers `charge.succeeded` is sent when a manual-capture charge is *authorised* (`captured: false`). So the moment the renter's deposit is put on hold, the lender's wallet goes up by ฿900, even if the hold is later released in full and nothing is ever captured.
@@ -37,7 +37,7 @@ The same applies to any payment where the amount received differs from the amoun
 
 **Verified by test:** `review/tests/webhook-router.review.test.ts`, F2: ฿300 captured from a ฿1,000 hold credits ฿900; an uncaptured `charge.succeeded` credits ฿900.
 
-**Instead:** never pay out a deposit on a payment event. Credit the lender from what was actually captured (`amount_received`, in satang, from the provider object or an API fetch), and only for captures, not authorisations. Ignore `charge.*` events for payments, or check `captured === true`. Keep the platform fee the provider actually took (`application_fee_amount`) rather than recomputing it (see finding 9).
+**Instead:** never pay out a deposit on a payment event. Credit the lender from what was actually captured (the PaymentIntent's `amount_received`, or a charge's `amount_captured`, in satang; change the mapping at line 143 to read it, from the provider object or an API fetch), and only for captures, not authorisations. Ignore `charge.*` events for payments, or check `captured === true`. Keep the platform fee the provider actually took (`application_fee_amount`) rather than recomputing it (see finding 9).
 
 ### 3. Critical: two copies of the same success at the same moment pay the lender twice
 
@@ -123,9 +123,9 @@ Matching by substring (`includes('succeeded')`, `includes('failed')`, `includes(
 
 **Where:** `platformFeeBaht`, lines 28-31 (the rule is in the README, "Conventions and platform facts": 10% of every amount, rounded down); lines 41, 103, 126, 143, 168-186.
 
-**What goes wrong:** the platform rule is that the fee is 10% **rounded down** to the satang. `Math.round(totalBaht * rate * 100) / 100` rounds half up, and on floats: for ฿100.05, `100.05 * 0.1 * 100` is `1000.5000000000001`, so the fee is ฿10.01 instead of ฿10.00 (likewise ฿20.05 → ฿2.01, ฿33.35 → ฿3.34). The lender is underpaid one satang on a fraction of bookings, and our fee no longer matches the `application_fee_amount` the provider actually took, so reconciliation never balances. Sums of `Number(t.amount)` over thousands of rows (lines 168, 170, 174, 178) accumulate float error, and `tx.amount - fee` (line 41) can store values like `90.00999999999999`. `env.PLATFORM_FEE_PERCENT` is likely a string from the environment; it works by coercion today and breaks silently if it is ever `"10%"` or empty (`NaN` fees).
+**What goes wrong:** the platform rule is that the fee is 10% **rounded down** to the satang. `Math.round(totalBaht * rate * 100) / 100` rounds half up, and on floats: for ฿100.05, `100.05 * 0.1 * 100` is `1000.5000000000001`, so the fee is ฿10.01 instead of ฿10.00 (likewise ฿20.05 → ฿2.01, ฿33.35 → ฿3.34). The lender is underpaid one satang on a fraction of bookings, and our fee no longer matches the `application_fee_amount` the provider actually took, so reconciliation never balances. Sums of `Number(t.amount)` over thousands of rows (lines 168, 170, 174, 178) accumulate float error, and `tx.amount - fee` (line 41) can store values like `90.00999999999999`. Question for the author (not verified, the old env module is not in the excerpt): is `env.PLATFORM_FEE_PERCENT` parsed to a number? If it is the raw environment string, `/ 100` coerces it today, but a value like `"10%"` or an empty string would give `NaN` fees with no error.
 
-**Verified by test:** `review/tests/webhook-router.review.test.ts`, F9: `platformFeeBaht(100.05)` is 10.01 and `platformFeeBaht(20.05)` is 2.01.
+**Verified by test:** `review/tests/webhook-router.review.test.ts`, F9: `platformFeeBaht` gives 10.01 for ฿100.05, 2.01 for ฿20.05 and 3.34 for ฿33.35.
 
 **Instead:** integer satang everywhere (`bigint` or integer columns), fee as `Math.floor(amount * 10 / 100)` on integers, or better, read the fee the provider actually charged from the event. Parse and validate configuration once at start-up.
 
