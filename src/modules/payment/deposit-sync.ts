@@ -1,8 +1,10 @@
 import type { Deps } from '../../app/deps';
 import { withTransaction } from '../../infra/db/pool';
 import { logger } from '../../infra/logger';
-import { applyPaymentIntent, chargesOf, type Charge } from './ledger.repository';
+import { applyPaymentIntent, chargesOf, findCharge, type Charge } from './ledger.repository';
 import { isTerminal } from './status';
+
+const MAX_READS = 3;
 
 /**
  * Before acting on deposit holds (settle, release on cancel), asks the provider for every deposit whose projected status
@@ -17,13 +19,24 @@ export async function syncPendingDeposits(deps: Deps, bookingId: string): Promis
   const charges = await chargesOf(deps.pool, bookingId);
   const pending = charges.filter((c) => c.purpose === 'DEPOSIT' && c.status !== 'requires_capture' && !isTerminal(c.status));
   if (pending.length === 0) return charges;
-  for (const charge of pending) {
-    const pi = await deps.provider.retrievePaymentIntent(charge.intentId);
-    if (pi.status !== charge.status) logger.info('deposit status refreshed from the provider', { chargeId: charge.id, from: charge.status, to: pi.status });
-    // `status_at` is provider time, and a read has none. Keep the time we already have (or the intent's own creation time, also provider time and never later than any of its events), so a provider event stamped
-    // after it still applies even if our clock runs ahead; the provider read wins the tie at that second.
-    const at = charge.statusAt ?? pi.created;
-    await withTransaction(deps.pool, (tx) => applyPaymentIntent(tx, pi, at, { source: 'provider_read', expected: { status: charge.status, statusAt: charge.statusAt } }));
+  for (const first of pending) {
+    let charge: Charge | null = first;
+    // Compare-and-set: if a webhook moves the row while we read, our read may be the older one. Read again, a few times,
+    // and fail closed (same as a provider error) rather than act on a status we could not confirm.
+    for (let attempt = 1; ; attempt++) {
+      const pi = await deps.provider.retrievePaymentIntent(charge.intentId);
+      if (pi.status !== charge.status) logger.info('deposit status refreshed from the provider', { chargeId: charge.id, from: charge.status, to: pi.status });
+      // `status_at` is provider time, and a read has none. Keep the time we already have (or the intent's own creation
+      // time, also provider time and never later than any of its events), so a provider event stamped after it still
+      // applies even if our clock runs ahead; the provider read wins the tie at that second.
+      const at = charge.statusAt ?? pi.created;
+      const expected = { status: charge.status, statusAt: charge.statusAt };
+      const applied = await withTransaction(deps.pool, (tx) => applyPaymentIntent(tx, pi, at, { source: 'provider_read', expected }));
+      if (!applied?.moved) break;
+      if (attempt >= MAX_READS) throw new Error(`deposit ${charge.id} kept changing while it was read from the provider`);
+      charge = await findCharge(deps.pool, charge.id);
+      if (!charge || charge.status === 'requires_capture' || isTerminal(charge.status)) break;
+    }
   }
   return chargesOf(deps.pool, bookingId);
 }

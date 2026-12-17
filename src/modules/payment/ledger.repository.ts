@@ -123,7 +123,7 @@ export async function applyPaymentIntent(
      */
     expected?: { status: string; statusAt: number | null };
   } = {},
-): Promise<{ bookingId: string; inserted: LedgerFact[] } | null> {
+): Promise<{ bookingId: string; inserted: LedgerFact[]; moved?: boolean } | null> {
   const charge = await lockChargeByIntent(tx, pi.id);
   if (!charge) return null;
   const moved = opts.expected !== undefined && (charge.status !== opts.expected.status || charge.statusAt !== opts.expected.statusAt);
@@ -138,7 +138,7 @@ export async function applyPaymentIntent(
   }
   const holdKnown = (await intentLedger(tx, pi.id)).some((e) => e.kind === 'HOLD_PLACED');
   const inserted = await recordFacts(tx, charge, factsFromIntent(pi, { holdKnown }), new Date(at * 1000));
-  return { bookingId: charge.bookingId, inserted };
+  return { bookingId: charge.bookingId, inserted, moved };
 }
 
 export type RefundApplication =
