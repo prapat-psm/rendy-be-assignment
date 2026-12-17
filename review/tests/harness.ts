@@ -72,10 +72,11 @@ export function ageAllRows(days: number) {
   for (const t of store.rows('transaction')) t.createdAt = past;
 }
 
-export const piSucceeded = (id: string, amountReceived: number) => ({
+/** `amount` is what we asked for (the hold), `amountReceived` what was captured; they differ on a partial capture. */
+export const piSucceeded = (id: string, amountReceived: number, amount: number = amountReceived) => ({
   id: `evt_${Math.random().toString(36).slice(2)}`,
   type: 'payment_intent.succeeded',
-  data: { object: { object: 'payment_intent', id, amount: amountReceived, amount_received: amountReceived, status: 'succeeded' } },
+  data: { object: { object: 'payment_intent', id, amount, amount_received: amountReceived, status: 'succeeded' } },
 });
 export const chargeEvent = (type: string, pi: string, extra: object = {}) => ({
   id: `evt_${Math.random().toString(36).slice(2)}`,

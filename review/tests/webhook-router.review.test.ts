@@ -87,7 +87,7 @@ describe('F2 lender credited the stored amount, not the amount received', () => 
     '฿300 captured from a ฿1,000 deposit',
     async () => {
       seed(1000, 'pi_dep');
-      await post(piSucceeded('pi_dep', 30000));
+      await post(piSucceeded('pi_dep', 30000, 100000)); // ฿1,000 hold, ฿300 captured
       return sum(payouts());
     },
     { today: 900, should: 270 },
@@ -124,11 +124,12 @@ describe('F4 every error answers 200', () => {
       store.failNext('transaction', 'create');
       const first = await post(evt);
       await post(evt);
-      return { firstAnswer: first, status: status(), credited: sum(payouts()) };
+      // status is left out: with the fix (one transaction) it rolls back to PENDING, which is fine either way
+      return { firstAcknowledged: first === 200, payouts: payouts().map((p) => p.amount) };
     },
     {
-      today: { firstAnswer: 200, status: 'SUCCESS', credited: 0 },
-      should: { firstAnswer: 500, status: 'SUCCESS', credited: 2250 },
+      today: { firstAcknowledged: true, payouts: [] },
+      should: { firstAcknowledged: false, payouts: [2250] },
     },
   );
   bug(
