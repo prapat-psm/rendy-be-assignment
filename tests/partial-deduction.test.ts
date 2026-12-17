@@ -144,6 +144,18 @@ describe('other refunds on a partly captured deposit', () => {
     expect((await ledgerOf(deps.pool, bookingId)).filter((e) => e.kind === 'HOLD_REMAINDER_REFUND')).toHaveLength(1);
   });
 
+  it('a remainder settlement recorded stays a remainder when its webhook falls outside the time window', async () => {
+    // e.g. the capture was recorded late after a crash and retry: the webhook must not re-decide it as a REFUND
+    const { bookingId, deposit } = await deductedBooking();
+    deps.provider.takeEvents();
+    const rest = [...deps.provider.refunds.values()].find((r) => r.paymentIntentId === deposit!.intentId)!;
+    const late = deps.provider.emitWebhook('refund.created', { ...rest, created: rest.created + 600 }, { created: rest.created + 600 });
+    expect((await handleProviderWebhook(deps, late)).status).toBe(200);
+    await runScheduledJobs(deps);
+    await expectDeducted(bookingId);
+    expect((await ledgerOf(deps.pool, bookingId)).map((e) => e.kind)).not.toContain('REFUND');
+  });
+
   it('a recorded remainder that the provider later reports failed changes nothing', async () => {
     const { bookingId, deposit } = await deductedBooking();
     deps.clock.tick(71_000);
