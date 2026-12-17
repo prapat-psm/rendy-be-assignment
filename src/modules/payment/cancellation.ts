@@ -35,11 +35,13 @@ export async function releaseHoldsOnCancel(deps: Deps, message: BusMessage): Pro
 /** A delayed or retried delivery refunds only the amount still held by the provider. */
 export async function refundLateRent(deps: Deps, message: BusMessage): Promise<void> {
   const { bookingId, intentId } = message.payload as LateRentPaymentPayload;
-  await withMoneyLock(deps, bookingId, 'wait', async () => {
+  // Waiting deliveries would occupy connections needed by the lock holder to write the refund.
+  const result = await withMoneyLock(deps, bookingId, 'skip', async () => {
     const money = await syncRefundsBeforeRefund(deps, { bookingId, intentId });
     const amount = money.charges.find((charge) => charge.intentId === intentId)?.refundable ?? 0;
     if (!amount) return;
     const refund = await deps.provider.createRefund({ intentId, amount, metadata: { lendlotRequestedBy: 'system:booking-cancelled' } });
     await withTransaction(deps.pool, (tx) => applyRefund(tx, deps, refund, refund.created));
   });
+  if (result === null) throw new Error(`Money lock busy for ${bookingId}, retry late rent refund`);
 }

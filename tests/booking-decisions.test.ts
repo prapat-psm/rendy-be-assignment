@@ -1,3 +1,4 @@
+import { drainOutbox } from '../src/app/workers';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getBooking, logActivity } from '../src/api/bookings';
@@ -119,6 +120,37 @@ describe('BE-2: a booking gets one decision', () => {
     );
     expect((await loadBookingMoney(deps.pool, bookingId)).netPaid).toBe(0);
     expect(deps.bus.deadLetters).toHaveLength(0);
+  });
+
+  it('requeues duplicate deliveries without holding pool connections while a refund is in progress', async () => {
+    const { bookingId } = await acceptedBooking(deps, { pricePerDay: 20_000 });
+    const { intentId } = await startPayment(deps, renter, { bookingId, purpose: 'RENT', requestId: randomUUID() });
+    await logActivity(deps, renter, { bookingId, type: 'cancel' });
+    await runWorkers(deps);
+    await deps.provider.completeCheckout(intentId);
+    for (const event of deps.provider.takeEvents()) await handleProviderWebhook(deps, event);
+    await drainOutbox(deps);
+
+    const release = deps.provider.hold('listRefunds');
+    const first = deps.bus.deliver(deps);
+    const duplicates = deps.pool.options.max - 1;
+    const watchdog = setTimeout(release, 3000);
+    try {
+      await release.arrived;
+      for (let i = 0; i < duplicates; i++) {
+        expect(deps.bus.redeliver((m) => m.key === bookingId && m.topic === Topic.LateRentPayment)).toBe(1);
+      }
+      expect(await deps.bus.deliver(deps, { concurrency: duplicates })).toEqual({ delivered: 0, failed: duplicates });
+      expect(deps.bus.pending()).toBe(duplicates);
+    } finally {
+      clearTimeout(watchdog);
+      release();
+      await first;
+    }
+    await runWorkers(deps);
+    expect(deps.bus.deadLetters).toHaveLength(0);
+    expect(await deps.provider.listRefunds(intentId)).toHaveLength(1);
+    expect((await loadBookingMoney(deps.pool, bookingId)).netPaid).toBe(0);
   });
 
   it('recovers a provider refund whose response was lost before recording it', async () => {
