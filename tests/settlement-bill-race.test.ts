@@ -153,6 +153,22 @@ describe('after the settlement the bill can go down, not up', () => {
     await expectBillCollected(bookingId);
   });
 
+  it('refunds only the bill reduction after a partial capture, even with late release webhooks', async () => {
+    const { bookingId, deposit } = await returnedBooking(deps, terms);
+    await chargeDamage(deps, bookingId, 30_000);
+    await settleBooking(deps, lender, { bookingId });
+    await lower(bookingId, 10_000);
+    await runWorkers(deps);
+    await deliverWebhooks(deps, { order: 'reverse' });
+    await settleDown();
+
+    const summary = await getPaymentSummary(deps, lender, { bookingId });
+    expect([summary.netPaid, summary.refunded, summary.balanceDue, summary.platformFee]).toEqual([45_000, 10_000, 0, 4_500]);
+    const refunds = await deps.provider.listRefunds(deposit!.intentId);
+    expect(refunds.map((r) => r.amount).sort((a, b) => a - b)).toEqual([10_000, 70_000]);
+    await expectBillCollected(bookingId);
+  });
+
   it('shrinks a balance due instead of refunding when the deposit did not cover the bill', async () => {
     const { bookingId } = await returnedBooking(deps, { pricePerDay: 20_000, deposit: 50_000 });
     await chargeDamage(deps, bookingId, 80_000);

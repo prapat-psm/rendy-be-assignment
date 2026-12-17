@@ -1,6 +1,5 @@
 # Decisions
 
-Fill in one section per ticket. Short is fine; specific is better. Point at files, tests and numbers. If you ran out of time on something, say what you would do next and why.
 
 ## BE-1: Deposit stuck on "Payment processing"
 
@@ -47,7 +46,6 @@ Fill in one section per ticket. Short is fine; specific is better. Point at file
 
 ## BE-4: Fully refunded booking still shows ฿0.01 of platform fee
 
-Worked test first: each behaviour below has a red commit (test watched failing for the expected reason) followed by a green commit.
 
 - **Cause:** two things in `factsFromRefund` (`src/modules/payment/ledger.ts`), plus one in where the fee came from.
   1. Every refund returned `floor(fee * amount / captured)` on its own. The provider returns the remainder on the refund that fully refunds the charge. ฿100.01 refunded as 3333 + 3333 + 3335: ledger 333 + 333 + 333 = 999, provider 333 + 333 + 334 = 1000, so 1 satang kept.
@@ -78,7 +76,7 @@ Worked test first: each behaviour below has a red commit (test watched failing f
   - unit tests of `feeReturnedByRefund` edge cases (nothing captured, zero amount, overshoot, inconsistent ledger).
   - The fake provider implements the provider's documented rule; the tests prove we agree with that rule, not with the real provider's rounding in every case.
   - Unit tests for the rule and the reversal in `tests/ledger.unit.test.ts`.
-- **What I would do next:** backfill bookings already recorded: compare per charge `sum(REFUND.platform_fee) - sum(REFUND_REVERSED.platform_fee)` with the provider and append a correcting fact (append-only ledger, so a new kind such as `FEE_ADJUSTMENT`, which needs a migration extending the CHECK). With BE-3: the provider's own refund for the uncaptured part of a hold returns 0 fee, which the provider read now records; once BE-3 stops recording those as REFUND they also stop counting as live refunds in the rule.
+- **What I would do next:** backfill bookings already recorded: compare per charge `sum(REFUND.platform_fee) - sum(REFUND_REVERSED.platform_fee)` with the provider and append a correcting fact (append-only ledger, so a new kind such as `FEE_ADJUSTMENT`, which needs a migration extending the CHECK). With BE-3: the provider's own refund for the uncaptured part of a hold returns 0 fee, which the provider read now records; BE-3 records the release separately so it is excluded from live refunds.
 
 ## BE-5: A damage charge added during settlement is never collected
 
@@ -107,7 +105,8 @@ Worked test first: each behaviour below has a red commit (test watched failing f
   - A dropped `bill.entry_added`: the hourly job sees `bill_summary.charges_total` differ from the settlement's `outcome.chargesTotal` and squares up. A booking busy with another money operation is counted as `skipped` (not an error) and retried on the next run.
   - Duplicates, including concurrent ones: `squareUp` works out the refund from the bill and the ledger, not from the event, under the per-booking money lock. The copy that loses the lock throws so the bus redelivers, and on redelivery finds nothing to do. Refunds go through `syncRefundsBeforeRefund`, so a refund that reached the provider but crashed before the ledger write is found and not repeated.
 - **How it was built:** test first, one cycle at a time (plan in `docs/superpowers/plans/2026-12-16-be5-settlement-never-loses-bill-entries.md`). Every `test(BE-5): ... (red)` commit was run and seen failing for the expected reason before the `fix(BE-5): ... (green)` commit after it.
-- **Tests added:** `tests/settlement-bill-race.test.ts`, 22 tests.
+- **Tests added:** `tests/settlement-bill-race.test.ts`, 23 tests.
+  - Integration with BE-3 and BE-4 covers a ฿300 capture from a ฿1,000 hold, then a ฿100 bill reduction before the release webhook arrives. Only ฿100 counts as a refund and the fee kept is ฿45.
   - The final `squareUp` is awaited inside the settlement error handler. A failed final refund marks the settlement FAILED immediately. A retry after a 5,000-satang adjustment refunds exactly once.
   - the production case: the lender adds ฿200 damage while payment is calling the provider → `CONFLICT`, bill unchanged, booking settled;
   - the other order: an entry transaction holds the row when Settle is tapped → the settlement waits, prices ฿450 and captures ฿200;
@@ -119,7 +118,6 @@ Worked test first: each behaviour below has a red commit (test watched failing f
   - review follow-ups: the settlements insert fails → the bill stays open and the next Settle collects the damage added meanwhile; a bill lowered while the settlement is `EXECUTING` → redelivered and refunded once it finishes; a busy booking in the hourly job → `skipped`, not `errors`; a settlement left `EXECUTING` by a crash → the message is acknowledged, not retried until dead-lettered; a pre-BE-5 lost entry plus a lowered bill → no balance due, still in `legacyBillsToReview`; migration 006 leaves `FAILED` settlements open; stuck `EXECUTING`/`FAILED` settlements are reported by the hourly job.
 - **What I would do next:**
   - Go through `legacyBillsToReview` in production (the ฿200 case) with support and decide per booking whether to bill the renter; if so, tell them first. `finish` notifies only on the first close, so a balance that appears later would be silent.
-  - BE-3 interacts with this: the lowering tests use a full deposit capture, because with a partial capture `syncRefundsBeforeRefund` records the provider's refund object for the released part as a refund (the BE-3 bug) and the numbers go wrong. Re-run these tests with a partial capture once BE-3 lands.
   - Settlements stuck in `EXECUTING` (over 15 minutes) or `FAILED` are now returned by the hourly job (`stuckSettlements`) and logged as an error: their bill stays closed and a bill lowered meanwhile is refunded only when the lender settles again. Next: alert on that list, and give the lender (or ops) a "retry settle" path rather than retrying automatically, because a crash may have left provider steps half done.
   - Connections: a settlement holds one pooled connection for the money lock and takes a second for each query. This was already so before BE-5 (`refundRenter` and the old `settleBooking` did the same), but with as many concurrent money operations as the pool has connections they could all wait for a second one. Next: run the operation's queries on the lock's own connection, or size the pool for it.
   - The hourly query compares every finished settlement's bill with its outcome; it has the same shape as the existing ledger check (one indexed lookup per settlement), but it grows with the table. Next: limit it to settlements with a bill entry newer than their closure, and check `EXPLAIN ANALYZE` on production-sized data.
@@ -150,11 +148,6 @@ Worked test-first: each cause below was a failing test committed on its own (`te
   - Both delivery paths suppress notices before the configured cutoff, preserve the completion event and notify at the boundary. With no cutoff configured, historical bookings can still send notices.
   - From the PR review: `notify` with nothing to send does not mark the message handled; the hourly catch-up skips settlements whose booking is not `returned` (no hourly error log), and takes at most 100 per run, oldest first. The activities that end 'returned' are derived from `bookingPhase` (`LEAVE_RETURNED`), so the query follows the lifecycle if an activity type is added.
 - **What I would do next:**
-  - BE-5 builds on this. `addBillEntry` still checks `settlement_status` outside the booking lock, so an entry can land between payment reading `charges_total` and this handler; that race is BE-5's design.
   - A finished settlement whose booking is not `returned` reaches dead letters through the bus, but the catch-up skips it; an alert on dead letters (or a daily report of such settlements) is still needed.
   - `notify` uses one consumer name for every subscription it serves. Each topic has one notification handler. Renaming the consumer would invalidate existing deduplication keys on replay. Give future independent channels their own keys.
   - Review `payment.release-holds-on-cancel` the same way for duplicate and concurrent delivery.
-
-## Anything else
-
-Other bugs or risks you noticed, things you chose not to fix, assumptions you made.

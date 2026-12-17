@@ -138,7 +138,7 @@ async function executeStep(deps: Deps, settlementId: string, bookingId: string, 
             // An account may omit the remainder entirely. Verify a possible dashboard refund before tagging it.
             const candidates = refunds.filter((r) => r.amount === released && (r.status === 'succeeded' || r.status === 'pending'));
             if (candidates.length === 1) {
-              const fee = await deps.provider.refundFeeReturned(candidates[0]!.id);
+              const fee = await providerFeeReturned(deps, candidates[0]!);
               if (fee !== 0 || (pi.applicationFeeAmount ?? 0) * released < pi.amountReceived) return;
             }
           }

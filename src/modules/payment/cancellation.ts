@@ -2,18 +2,17 @@ import type { Deps } from '../../app/deps';
 import { withTransaction } from '../../infra/db/pool';
 import { logger } from '../../infra/logger';
 import type { BusMessage } from '../../infra/outbox/bus';
-import type { BookingEventPayload } from '../../shared/events';
+import type { BookingEventPayload, LateRentPaymentPayload } from '../../shared/events';
 import { syncPendingDeposits } from './deposit-sync';
-import type { LateRentPaymentPayload } from '../../shared/events';
 import { withMoneyLock } from './money-lock';
 import { syncRefundsBeforeRefund } from './refund-guard';
-import { applyRefund, applyPaymentIntent } from './ledger.repository';
+import { applyRefund, applyPaymentIntent, providerFeeReturned } from './ledger.repository';
 
 const CONSUMER = 'payment.release-holds-on-cancel';
 
 /**
- * A cancelled booking keeps no deposit: every hold still on the renter's card is released. Paid rent on a cancelled
- * booking is refunded by support for now.
+ * A cancelled booking keeps no deposit: every hold still on the renter's card is released. Rent recorded after
+ * cancellation is handled separately by refundLateRent.
  */
 export async function releaseHoldsOnCancel(deps: Deps, message: BusMessage): Promise<void> {
   const { bookingId } = message.payload as BookingEventPayload;
@@ -42,7 +41,8 @@ export async function refundLateRent(deps: Deps, message: BusMessage): Promise<v
     const amount = money.charges.find((charge) => charge.intentId === intentId)?.refundable ?? 0;
     if (!amount) return;
     const refund = await deps.provider.createRefund({ intentId, amount, metadata: { lendlotRequestedBy: 'system:booking-cancelled' } });
-    await withTransaction(deps.pool, (tx) => applyRefund(tx, deps, refund, refund.created));
+    const fee = await providerFeeReturned(deps, refund, { fallback: true });
+    await withTransaction(deps.pool, (tx) => applyRefund(tx, deps, refund, refund.created, fee));
   });
   if (result === null) throw new Error(`Money lock busy for ${bookingId}, retry late rent refund`);
 }
