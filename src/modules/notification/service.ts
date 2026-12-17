@@ -32,7 +32,14 @@ async function compose(deps: Deps, message: BusMessage): Promise<Note[]> {
       if (cutoff && Date.parse(p.occurredAt) < cutoff.getTime()) return [];
       const who = await participants(deps, p.bookingId);
       if (!who) return [];
-      const extra = p.balanceDue > 0 ? ` A balance of ${formatTHB(p.balanceDue)} is due.` : '';
+      // A delayed notice should reflect payments recorded since the original settlement.
+      const { rows } = await deps.pool.query<{ balance: number | null }>(
+        `SELECT (outcome->>'balanceDue')::bigint AS balance FROM settlements WHERE id = $1 AND booking_id = $2`,
+        [p.settlementId, p.bookingId],
+      );
+      const balance = rows[0]?.balance;
+      if (balance == null) throw new Error('Missing settlement balance for notification');
+      const extra = balance > 0 ? ` A balance of ${formatTHB(balance)} is due.` : '';
       return [
         { userId: who.renterId, kind: 'booking_completed', body: `Your rental is complete.${extra}` },
         { userId: who.lenderId, kind: 'booking_completed', body: 'The rental is complete and settled.' },

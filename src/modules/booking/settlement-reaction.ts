@@ -96,10 +96,11 @@ export async function catchUpSettlements(deps: Deps): Promise<{ applied: number;
   let errors = 0;
   for (const r of rows) {
     try {
+      if (r.balance_due === null) throw new Error('Missing settlement balance');
       const result = await applySettlement(deps, {
         bookingId: r.booking_id,
         settlementId: r.id,
-        balanceDue: Number(r.balance_due ?? 0),
+        balanceDue: r.balance_due,
         occurredAt: r.closed_at?.toISOString(),
       });
       if (result === 'applied') applied += 1;
