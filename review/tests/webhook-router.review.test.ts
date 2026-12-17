@@ -93,7 +93,8 @@ describe('F2 lender credited the stored amount, not the amount received', () => 
     { today: 900, should: 270 },
   );
   bug(
-    'charge.succeeded for an authorised, uncaptured hold',
+    // Assumes the provider sends charge.succeeded on authorisation (Stripe does); see REVIEW.md finding 2.
+    'charge.succeeded for an authorised, uncaptured hold (assumes Stripe-like events)',
     async () => {
       seed(1000, 'pi_dep');
       await post(chargeEvent('charge.succeeded', 'pi_dep', { amount: 100000, captured: false }));
