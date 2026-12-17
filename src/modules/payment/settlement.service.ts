@@ -289,11 +289,11 @@ export const STUCK_AFTER_MS = 15 * 60_000;
  * closed, and a bill lowered meanwhile is not refunded until the lender settles again, so someone has to look.
  */
 export async function stuckSettlements(deps: Deps): Promise<{ bookingId: string; settlementId: string; status: SettlementStatus; since: Date }[]> {
-  const { rows } = await deps.pool.query<{ booking_id: string; id: string; status: SettlementStatus; created_at: Date }>(
-    `SELECT booking_id, id, status, coalesce(executing_since, created_at) AS created_at FROM settlements
+  const { rows } = await deps.pool.query<{ booking_id: string; id: string; status: SettlementStatus; since: Date }>(
+    `SELECT booking_id, id, status, coalesce(executing_since, created_at) AS since FROM settlements
       WHERE status = 'FAILED' OR (status = 'EXECUTING' AND coalesce(executing_since, created_at) < $1)
       ORDER BY 4`,
     [new Date(deps.clock.now().getTime() - STUCK_AFTER_MS)],
   );
-  return rows.map((r) => ({ bookingId: r.booking_id, settlementId: r.id, status: r.status, since: r.created_at }));
+  return rows.map((r) => ({ bookingId: r.booking_id, settlementId: r.id, status: r.status, since: r.since }));
 }
