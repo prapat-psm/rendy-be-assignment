@@ -16,13 +16,16 @@ const PAYABLE_PHASES = ['accepted', 'in_rental'];
 /**
  * The renter starts a checkout: RENT pays what the bill asks now, DEPOSIT places the deposit hold on the card, BALANCE
  * pays the balance a settlement left. Returns the PaymentIntent the client confirms. Repeating a requestId returns the
- * same charge.
+ * same charge, except on a cancelled booking, which answers CONFLICT even for a repeat: handing the client the old
+ * intent again would invite it to pay for a booking that no longer exists. If that intent is still confirmed at the
+ * provider, the payment is recorded and refunded automatically (`refundLateRent`, `sweepLateRentRefunds`).
  */
 export async function startPayment(deps: Deps, ctx: Ctx, input: { bookingId: string; purpose: ChargePurpose; requestId: string }) {
   const booking = await bookingWithPhase(deps.pool, input.bookingId);
   if (!booking) return notFound('Booking not found');
   if (booking.renterId !== ctx.userId) forbidden('Only the renter pays for a booking');
 
+  // Before the requestId replay on purpose: see the comment above.
   if (booking.phase === 'cancelled') conflict('Nothing to pay on a cancelled booking');
 
   const { rows: same } = await deps.pool.query<{ id: string; intent_id: string; amount: number }>(
