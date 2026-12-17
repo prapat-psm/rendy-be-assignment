@@ -51,7 +51,7 @@ Worked test-first: each cause below was a failing test committed on its own (`te
   5. It would settle a booking in any phase.
 - **Fix:**
   - `app/subscriptions.ts`: subscribe `onPaymentSettled` as `booking.settlement-reaction`.
-  - `booking/settlement-reaction.ts`: `applySettlement` takes the booking row `FOR UPDATE` (the same lock booking uses for changes), checks `settlement_status` and the phase under it, and writes the status, the `settle` activity and the `booking.settled` outbox row in one transaction. The booking's own state is the idempotency key, so a copy under another message id, or the catch-up job, is also a no-op. A booking that is not `returned` is logged and left alone.
+  - `booking/settlement-reaction.ts`: `applySettlement` takes the booking row `FOR UPDATE` (the same lock booking uses for changes), checks `settlement_status` and the phase under it, and writes the status, the `settle` activity and the `booking.settled` outbox row in one transaction. The booking's own state is the idempotency key, so a copy under another message id, or the catch-up job, is also a no-op. A message for a booking that is not `returned` throws, so the bus retries it and parks it in dead letters instead of acking it silently (payment reads `return_confirmed` before it settles, so this cannot be a message arriving early).
   - `notification/service.ts`: `notify` inserts `(consumer, message_id)` into `processed_messages` and the notifications in one transaction; a copy hits the primary key (a concurrent one waits for the first to commit) and stores nothing. This applies to every topic `notify` handles.
   - `app/workers.ts`: the hourly jobs also run `catchUpSettlements`, which applies every finished settlement (`COMPLETED`/`COMPLETED_BALANCE_DUE`) whose booking is still `OPEN`. `runScheduledJobs` returns a new `settlementsCaughtUp` field next to the existing ones.
 - **Tests added:** `tests/booking-settled.test.ts` (12 tests)
@@ -59,12 +59,12 @@ Worked test-first: each cause below was a failing test committed on its own (`te
   - Duplicates: a later redelivery (guard; passed before the fix); three copies delivered concurrently; `booking.settled` delivered twice concurrently notifies once.
   - Crash halfway: a test trigger fails the `booking.settled` outbox insert; the booking is still `OPEN` with no activity and no event, and the redelivery completes it once.
   - Lost message: the booking stays `OPEN` until `runScheduledJobs`, which completes it; running the job again and then a late copy changes nothing (guard).
-  - Edge cases: a booking that is only accepted is not settled; an unknown booking and an unreadable payload are ignored without throwing (guards).
-  - From the PR review: `notify` with nothing to send does not mark the message handled; the hourly catch-up skips settlements whose booking is not `returned` (no hourly error log), and takes at most 100 per run, oldest first.
+  - Edge cases: a message for a booking that is only accepted is refused (throws) and the booking is untouched; an unknown booking and an unreadable payload are ignored without throwing (guards).
+  - From the PR review: `notify` with nothing to send does not mark the message handled; the hourly catch-up skips settlements whose booking is not `returned` (no hourly error log), and takes at most 100 per run, oldest first. The activities that end 'returned' are derived from `bookingPhase` (`LEAVE_RETURNED`), so the query follows the lifecycle if an activity type is added.
 - **What I would do next:**
   - BE-5 builds on this. `addBillEntry` still checks `settlement_status` outside the booking lock, so an entry can land between payment reading `charges_total` and this handler; that race is BE-5's design.
   - Backfill: the first hourly run will complete every booking settled before this fix and send a late "Your rental is complete". I would run it once by hand with notifications muted (or date-limited) before turning the job on.
-  - A finished settlement whose booking is not `returned` is now skipped by the catch-up, so nobody hears about it; it should feed an alert or a daily ops report.
+  - A finished settlement whose booking is not `returned` reaches dead letters through the bus, but the catch-up skips it; an alert on dead letters (or a daily report of such settlements) is still needed.
   - `notify` uses one consumer name for every subscription it serves. Fine while each topic has one notify subscription; give each its own name if that changes.
   - Review `payment.release-holds-on-cancel` the same way for duplicate and concurrent delivery.
 
