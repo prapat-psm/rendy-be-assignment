@@ -362,19 +362,43 @@ describe('review follow-ups', () => {
     expect(later).toContainEqual(expect.objectContaining({ bookingId: failed, status: 'FAILED' }));
   });
 
-  it('reopens the bill when a settlement fails before any money moved', async () => {
-    const { bookingId } = await returnedBooking(deps, terms);
-    const release = deps.provider.cancelPaymentIntent.bind(deps.provider);
-    deps.provider.cancelPaymentIntent = async () => {
+  it('keeps the bill closed when a provider call fails: the call may have gone through, so only a new Settle reprices', async () => {
+    const { bookingId } = await returnedBooking(deps, { ...terms, deposit: 30_000 });
+    await chargeDamage(deps, bookingId, 30_000);
+    const capture = deps.provider.capturePaymentIntent.bind(deps.provider);
+    deps.provider.capturePaymentIntent = async () => {
       throw new Error('provider timeout');
     };
     try {
       expect(await code(settleBooking(deps, lender, { bookingId }))).toContain('provider timeout');
     } finally {
-      deps.provider.cancelPaymentIntent = release;
+      deps.provider.capturePaymentIntent = capture;
     }
-    // Nothing was collected, so the lender can still add the damage they found, and the next Settle collects it.
-    expect(await code(chargeDamage(deps, bookingId, 20_000))).toBe('ok');
-    expect((await settleBooking(deps, lender, { bookingId })).plan.chargesTotal).toBe(45_000);
+    // A timeout says nothing about whether the capture happened: no new charge, but the bill can still go down.
+    expect(await code(chargeDamage(deps, bookingId, 20_000))).toBe('CONFLICT');
+    expect(await code(lower(bookingId, 10_000))).toBe('ok');
+    expect((await runScheduledJobs(deps)).stuckSettlements).toContainEqual(expect.objectContaining({ bookingId, status: 'FAILED' }));
+    // The lender settles again: priced on the bill as it is now.
+    const s = await settleBooking(deps, lender, { bookingId });
+    expect([s.status, s.plan.chargesTotal]).toEqual(['COMPLETED', 45_000]);
+  });
+
+  it('does not hold back a bill-entry message that raised the bill before it closed while a settlement runs', async () => {
+    const { bookingId } = await returnedBooking(deps, terms);
+    await chargeDamage(deps, bookingId, 20_000);
+    await drainOutbox(deps);
+    const settling = await deps.pool.connect();
+    try {
+      await settling.query('SELECT pg_advisory_lock(hashtext($1))', [`money:${bookingId}`]);
+      await deps.pool.query(
+        `INSERT INTO settlements (id, booking_id, status, plan, created_by, created_at) VALUES ('stl_run_${bookingId}', $1, 'EXECUTING', '{"chargesTotal":45000}', $2, now())`,
+        [bookingId, lender.userId],
+      );
+      // The settlement priced this entry; there is nothing to refund, so there is nothing to retry.
+      expect((await deps.bus.deliver(deps)).failed).toBe(0);
+    } finally {
+      await settling.query('SELECT pg_advisory_unlock(hashtext($1))', [`money:${bookingId}`]);
+      settling.release();
+    }
   });
 });
