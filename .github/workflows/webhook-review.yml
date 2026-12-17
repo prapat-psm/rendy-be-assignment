@@ -1,0 +1,24 @@
+name: Webhook review reproductions
+on:
+  pull_request:
+    paths:
+      - 'review/**'
+      - 'package*.json'
+      - '.github/workflows/webhook-review.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  review-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run test:review
