@@ -63,17 +63,23 @@ describe('F1 signature check fails open', () => {
     { today: { refused: false, credited: 2250 }, should: { refused: true, credited: 0 } },
   );
   bug(
-    'a replayed genuine event pays again once the row is back to PENDING (event id is never stored)',
+    'one captured, correctly signed charge.refunded replayed three times debits the lender three times',
     async () => {
-      seed(2500);
-      const evt = piSucceeded('pi_1', 250000);
-      await post(evt);
-      store.rows('transaction')[0]!.status = TransactionStatus.PENDING;
-      await post(evt);
-      return payouts().length;
+      seed(100);
+      await post(piSucceeded('pi_1', 10000));
+      const captured = chargeEvent('charge.refunded', 'pi_1', { amount: 10000, amount_refunded: 5000 });
+      for (let i = 0; i < 3; i++) await post(captured);
+      return refunds().length;
     },
-    { today: 2, should: 1 },
+    { today: 3, should: 1 },
   );
+  it('checked, not a bug: replaying a payment success after it is SUCCESS pays nothing (status guard, line 59)', async () => {
+    seed(2500);
+    const evt = piSucceeded('pi_1', 250000);
+    await post(evt);
+    await post(evt);
+    expect(payouts()).toHaveLength(1);
+  });
 });
 
 describe('F2 lender credited the stored amount, not the amount received', () => {
