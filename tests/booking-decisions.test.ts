@@ -238,8 +238,10 @@ describe('BE-2: a booking gets one decision', () => {
       await waitUntilBlockedBy(pid);
       await writer.query('COMMIT');
       expect(await rejected).toBe('23514');
-    } finally {
+    } catch (err) {
       await writer.query('ROLLBACK');
+      throw err;
+    } finally {
       writer.release();
     }
     await deps.pool.query(sql, [bookingId, 'cancel']);
