@@ -401,4 +401,30 @@ describe('review follow-ups', () => {
       settling.release();
     }
   });
+
+  it('does not report a retried settlement as stuck while it is running', async () => {
+    const { bookingId } = await returnedBooking(deps, terms);
+    const release = deps.provider.cancelPaymentIntent.bind(deps.provider);
+    deps.provider.cancelPaymentIntent = async () => {
+      throw new Error('provider timeout');
+    };
+    try {
+      await code(settleBooking(deps, lender, { bookingId }));
+    } finally {
+      deps.provider.cancelPaymentIntent = release;
+    }
+    deps.clock.tick(24 * 60 * 60_000);
+    // The lender settles again a day later; the hourly job runs while the provider call is in flight.
+    let duringRetry: string[] = [];
+    deps.provider.cancelPaymentIntent = async (input) => {
+      duringRetry = (await runScheduledJobs(deps)).stuckSettlements.map((x) => x.bookingId);
+      return release(input);
+    };
+    try {
+      expect((await settleBooking(deps, lender, { bookingId })).status).toBe('COMPLETED');
+    } finally {
+      deps.provider.cancelPaymentIntent = release;
+    }
+    expect(duringRetry).not.toContain(bookingId);
+  });
 });
