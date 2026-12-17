@@ -151,6 +151,11 @@ export async function applyRefund(tx: PoolClient, deps: Pick<Deps, 'clock'>, ref
   const taken = entries.filter((e) => e.kind === 'PAYMENT' || e.kind === 'HOLD_CAPTURED');
   const captured = taken.reduce((s, e) => s + e.amount, 0);
   const fee = taken.reduce((s, e) => s + e.platformFee, 0);
+  // Known means booked either way, as isRefundBooked says. A refund already recorded as the hold remainder stays that:
+  // it never moved money, so a later status (failed, canceled) has nothing to reverse.
+  if (entries.some((e) => e.kind === 'HOLD_REMAINDER_REFUND' && e.objectId === refund.id)) {
+    return { status: 'applied', bookingId: charge.bookingId, inserted: [] };
+  }
   const refundKnown = entries.some((e) => e.kind === 'REFUND' && e.objectId === refund.id);
   if (captured === 0 && !refundKnown) return { status: 'capture_pending' };
 

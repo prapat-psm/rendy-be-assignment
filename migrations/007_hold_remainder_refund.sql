@@ -1,9 +1,21 @@
 -- BE-3: the provider's own Refund object for the uncaptured part of a partly captured hold is recorded as
 -- HOLD_REMAINDER_REFUND (known, but no money: HOLD_RELEASED already has it), not as REFUND.
 --
--- NOT VALID: the new check only widens the old one, so every existing row already satisfies it and the table scan is
--- skipped (ledger_entries is append-only and large; the scan would hold its lock while every webhook waits). New rows
--- are checked as usual. Not reversible while HOLD_REMAINDER_REFUND rows exist.
-ALTER TABLE ledger_entries DROP CONSTRAINT ledger_entries_kind_check;
+-- The old check is the inline CHECK from 004_payments.sql; its name is the one Postgres generated, so it is looked up
+-- rather than assumed. Dropping and adding a constraint takes an ACCESS EXCLUSIVE lock on ledger_entries until this
+-- migration commits: short, but webhooks writing the ledger wait for it. NOT VALID skips the full-table scan while that
+-- lock is held (every existing row satisfies the wider check anyway); 008 validates it under a lighter lock.
+--
+-- Rollback: code without HOLD_REMAINDER_REFUND cannot read or write these rows. Roll back by deploying the old code only
+-- after re-adding the old check, and only while no HOLD_REMAINDER_REFUND row exists; otherwise roll forward.
+DO $$
+DECLARE c text;
+BEGIN
+  FOR c IN SELECT conname FROM pg_constraint
+            WHERE conrelid = 'ledger_entries'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%kind%'
+  LOOP
+    EXECUTE format('ALTER TABLE ledger_entries DROP CONSTRAINT %I', c);
+  END LOOP;
+END $$;
 ALTER TABLE ledger_entries ADD CONSTRAINT ledger_entries_kind_check
   CHECK (kind IN ('PAYMENT', 'HOLD_PLACED', 'HOLD_CAPTURED', 'HOLD_RELEASED', 'REFUND', 'REFUND_REVERSED', 'HOLD_REMAINDER_REFUND')) NOT VALID;
